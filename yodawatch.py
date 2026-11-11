@@ -1,9 +1,14 @@
-"""Import model observations for one dog clip into a local event timeline."""
+"""Analyse a dog video with Gemini or import observations offline."""
 import argparse
+import getpass
 import json
 import math
+import os
 import re
+import sys
 from pathlib import Path
+
+from gemini_video import analyze_video
 
 
 def baseline_action(event):
@@ -16,13 +21,13 @@ def baseline_action(event):
         target = event.get("chewing_target")
         if target in ("household object", "household objects"):
             return "alert_candidate"
-        if target not in ("toy", "toys"):
+        if target not in ("toy", "toys", "food"):
             return "review"
     return "record_only"
 
 
 def build_timeline(clip_id, observations, video=None):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", clip_id):
+    if not re.fullmatch(r"[\w-]+", clip_id):
         raise ValueError("clip-id must use only letters, digits, underscores or hyphens")
     if not isinstance(observations, dict) or not isinstance(observations.get("events"), list):
         raise ValueError("expected an object containing an events array")
@@ -39,27 +44,61 @@ def build_timeline(clip_id, observations, video=None):
             "limitations": observations.get("limitations")}
 
 
-def main():
+def save_json(dest, value):
+    payload = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with dest.open("x", encoding="utf-8") as output:
+            output.write(payload)
+    except FileExistsError:
+        if dest.read_text(encoding="utf-8") != payload:
+            raise ValueError("Different output already exists; use a new --out-dir.")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--clip-id", required=True)
-    parser.add_argument("--observations", type=Path, required=True)
-    parser.add_argument("--video", type=Path, help="optional local evidence video; never uploaded")
+    parser.add_argument("--clip-id", help="defaults to the video filename without its extension")
+    parser.add_argument("--observations", type=Path, help="import JSON offline; no video is uploaded")
+    parser.add_argument("--video", type=Path, help="send this video to Google unless --observations is given")
+    parser.add_argument("--model", default="gemini-3.8-flash")
+    parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v1.txt")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.video and not args.video.is_file():
             raise ValueError("local evidence video does not exist")
-        observations = json.loads(args.observations.read_text(encoding="utf-8"))
-        record = build_timeline(args.clip_id, observations, str(args.video.resolve()) if args.video else None)
-        payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        dest = args.out_dir / (args.clip_id + ".json")
-        try:
-            with dest.open("x", encoding="utf-8") as output:
-                output.write(payload)
-        except FileExistsError:
-            if dest.read_text(encoding="utf-8") != payload:
-                raise ValueError("different output already exists; use a new --out-dir for a new run")
+        if not args.video and not args.observations:
+            raise ValueError("Pass --video to analyse a clip, or --observations for offline use.")
+        clip_id = args.clip_id
+        if not clip_id and args.video:
+            clip_id = re.sub(r"[^\w-]+", "_", args.video.stem)
+        if not clip_id or not re.fullmatch(r"[\w-]+", clip_id):
+            raise ValueError("Pass a --clip-id containing only letters, digits, underscores or hyphens.")
+        dest = args.out_dir / (clip_id + ".json")
+        raw = args.out_dir / "observations" / (clip_id + ".json")
+        if args.observations:
+            observations = json.loads(args.observations.read_text(encoding="utf-8"))
+        else:
+            # Don't pay for a call if this run already exists.
+            if dest.exists() or raw.exists():
+                raise ValueError("Run already exists; choose a new --out-dir or replay the saved observations.")
+            prompt = args.prompt.read_text(encoding="utf-8").strip()
+            if not prompt:
+                raise ValueError("Prompt file is empty.")
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            key = os.environ.get("GEMINI_API_KEY")
+            if not key and sys.stdin.isatty():
+                key = getpass.getpass("Gemini API key (hidden): ")
+            if not key:
+                raise ValueError("Set GEMINI_API_KEY locally before running video analysis.")
+            print(f"Sending one clip to Gemini ({args.model})...")
+            observations = analyze_video(args.video, prompt, args.model, key)
+            save_json(raw, observations)
+        record = build_timeline(clip_id, observations, str(args.video.resolve()) if args.video else None)
+        if not args.observations:
+            record["run"] = {"model": args.model, "prompt_file": args.prompt.name, "prompt": prompt}
+            print(f"Gemini observations: {raw}")
+        save_json(dest, record)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"error: {exc}\n")
     print(f"{len(record['events'])} event(s): {dest}")

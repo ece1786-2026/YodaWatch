@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "behavior": {"type": "string", "enum": ["chewing", "suspected vomiting"]},
+          "start_seconds": {"type": "number", "minimum": 0},
+          "end_seconds": {"type": "number", "minimum": 0},
+          "chewing_target": {"type": ["string", "null"]},
+          "visible_evidence": {"type": "string"},
+          "uncertainty_reason": {"type": ["string", "null"]}
+        },
+        "required": ["behavior", "start_seconds", "end_seconds", "chewing_target", "visible_evidence", "uncertainty_reason"]
+      }
+    },
+    "limitations": {"type": "string"}
+  },
+  "required": ["events", "limitations"]
+}

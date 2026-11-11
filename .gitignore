@@ -1,0 +1,12 @@
+.env
+.env.*
+.DS_Store
+__pycache__/
+.venv/
+local_data/
+outputs/
+*.mp4
+*.mov
+*.m4v
+*.avi
+*.webm

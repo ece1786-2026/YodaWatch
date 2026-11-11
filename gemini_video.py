@@ -2,6 +2,7 @@
 import json
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -60,11 +61,19 @@ def read_observations(result):
     raise ValueError("Gemini returned no final observation text.")
 
 
-def analyze_video(video, prompt, model, key):
+def ask_json(parts, schema, model, key):
+    body = {"model": model, "store": False, "input": parts,
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": schema}}
+    headers = {"x-goog-api-key": key, "Content-Type": "application/json", "Api-Revision": "2026-05-20"}
+    _, result = send(BASE + "/v1beta/interactions", "POST", headers, body)
+    return read_observations(result)
+
+
+@contextmanager
+def ready_video(video, key):
     mime = FORMATS.get(video.suffix.lower())
     if not mime or video.stat().st_size == 0:
         raise ValueError("Choose a nonempty MP4, M4V, MOV or WebM file.")
-    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     file = upload(video, mime, key)
     file_url = BASE + "/v1beta/" + file["name"]
     auth = {"x-goog-api-key": key}
@@ -76,16 +85,22 @@ def analyze_video(video, prompt, model, key):
         if file.get("state") != "ACTIVE" or not file.get("uri"):
             raise ValueError("Video did not become ready: " + str(file.get("state")))
 
-        body = {"model": model, "store": False,
-                "input": [{"type": "video", "uri": file["uri"], "mime_type": mime},
-                          {"type": "text", "text": prompt}],
-                "response_format": {"type": "text", "mime_type": "application/json", "schema": schema}}
-        headers = {"x-goog-api-key": key, "Content-Type": "application/json", "Api-Revision": "2026-05-20"}
-        _, result = send(BASE + "/v1beta/interactions", "POST", headers, body)
-        return read_observations(result)
+        part = {"type": "video", "uri": file["uri"], "mime_type": mime}
+        duration = file.get("videoMetadata", {}).get("videoDuration")
+        yield part, duration
     finally:
         # We only need the uploaded copy for this run.
         try:
             send(file_url, "DELETE", auth)
         except (ValueError, OSError):
             print("Could not delete the Gemini file: " + file_url.rsplit("/", 1)[-1], file=sys.stderr)
+
+
+def observe(part, prompt, model, key):
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    return ask_json([part, {"type": "text", "text": prompt}], schema, model, key)
+
+
+def analyze_video(video, prompt, model, key):
+    with ready_video(video, key) as (part, duration):
+        return observe(part, prompt, model, key)

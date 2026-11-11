@@ -8,11 +8,12 @@ import re
 import sys
 from pathlib import Path
 
-from gemini_video import analyze_video
+from gemini_video import observe, ready_video
+from monitoring_agent import monitor
 
 
 def baseline_action(event):
-    # Proposed actions for comparison with the future agent. No notification is sent.
+    # Proposed actions for comparison with the monitoring agent. No notification is sent.
     if event.get("uncertainty_reason") or not str(event.get("visible_evidence") or "").strip():
         return "review"
     if event["behavior"] == "suspected vomiting":
@@ -63,8 +64,11 @@ def main(argv=None):
     parser.add_argument("--model", default="gemini-3.8-flash")
     parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v1.txt")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
+    parser.add_argument("--agent", action="store_true", help="let Gemini request one focused visual review")
     args = parser.parse_args(argv)
     try:
+        if args.agent and args.observations:
+            raise ValueError("--agent requires live video analysis; --observations runs offline.")
         if args.video and not args.video.is_file():
             raise ValueError("local evidence video does not exist")
         if not args.video and not args.observations:
@@ -76,8 +80,10 @@ def main(argv=None):
             raise ValueError("Pass a --clip-id containing only letters, digits, underscores or hyphens.")
         dest = args.out_dir / (clip_id + ".json")
         raw = args.out_dir / "observations" / (clip_id + ".json")
+        video_path = str(args.video.resolve()) if args.video else None
         if args.observations:
             observations = json.loads(args.observations.read_text(encoding="utf-8"))
+            record = build_timeline(clip_id, observations, video_path)
         else:
             # Don't pay for a call if this run already exists.
             if dest.exists() or raw.exists():
@@ -92,10 +98,13 @@ def main(argv=None):
             if not key:
                 raise ValueError("Set GEMINI_API_KEY locally before running video analysis.")
             print(f"Sending one clip to Gemini ({args.model})...")
-            observations = analyze_video(args.video, prompt, args.model, key)
-            save_json(raw, observations)
-        record = build_timeline(clip_id, observations, str(args.video.resolve()) if args.video else None)
-        if not args.observations:
+            with ready_video(args.video, key) as (part, duration):
+                observations = observe(part, prompt, args.model, key)
+                save_json(raw, observations)
+                record = build_timeline(clip_id, observations, video_path)
+                if args.agent:
+                    monitor(record, part, duration, args.model, key)
+                    print("Monitoring agent:", record["agent_run"]["status"])
             record["run"] = {"model": args.model, "prompt_file": args.prompt.name, "prompt": prompt}
             print(f"Gemini observations: {raw}")
         save_json(dest, record)

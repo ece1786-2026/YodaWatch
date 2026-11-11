@@ -1,6 +1,6 @@
 # YodaWatch
 
-YodaWatch analyses a recorded dog clip for chewing and suspected vomiting. It saves the model's observations, checks timestamps and builds a local event timeline. Its alert decisions are currently a simple rule baseline. There is no live camera, notification sender or second-review agent yet.
+YodaWatch analyses a recorded dog clip for chewing and suspected vomiting. It saves the model's observations, checks timestamps and builds a local event timeline. It records proposed alert decisions locally. Use the fixed rules alone or compare them with a monitoring agent that can request a closer look.
 
 ## Run a video
 
@@ -18,6 +18,16 @@ For the command above, open:
 - `outputs/v1/observations/dog01.json` for the model observations before our rules.
 
 The clip ID defaults to the filename stem. Pass `--clip-id dog01` if you want a different ID. The model receives the video and prompt, not the original filename or any human label.
+
+## Try the monitoring agent
+
+```sh
+python3 yodawatch.py --video "local_data/dog01.mp4" --agent --out-dir outputs/agent-v1
+```
+
+Open `outputs/agent-v1/dog01.json`. Each event has a fixed-rule `baseline_action` and an `agent_decision` with a reason. Both start from the same observations. The agent can request one visual review per clip. The review reuses the uploaded file and examines up to 12 seconds around the event at 3 frames per second. The result updates that event in place. Look at `agent_run.review` for the time window and finding.
+
+An unresolved or failed review stays uncertain. If the first pass finds no events, the agent skips the clip, so it cannot recover a completely missed event. An alert candidate is saved in the timeline for evaluation. Phone notifications are outside this prototype.
 
 ## Compare prompts or rules
 

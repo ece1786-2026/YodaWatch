@@ -1,0 +1,76 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import gemini_video
+from yodawatch import main
+
+
+class VideoTest(unittest.TestCase):
+    def test_video_to_timeline_and_offline_replay(self):
+        expected = json.loads(Path(__file__).with_name("examples").joinpath("synthetic_observation.json").read_text())
+        calls = []
+
+        def fake_google(request, timeout):
+            method = request.get_method()
+            calls.append((method, request.full_url))
+            headers = {}
+            if "/upload/v1beta/" in request.full_url:
+                self.assertEqual(json.loads(request.data)["file"]["display_name"], "dog-clip")
+                headers["X-Goog-Upload-URL"] = "https://upload.example/test"
+                body = {}
+            elif request.full_url == "https://upload.example/test":
+                self.assertEqual(request.data.read(), b"test clip")
+                body = {"file": {"name": "files/abc", "state": "PROCESSING"}}
+            elif method == "GET":
+                body = {"name": "files/abc", "state": "ACTIVE", "uri": "https://file.example/abc"}
+            elif method == "DELETE":
+                body = {}
+            else:
+                sent = json.loads(request.data)
+                self.assertFalse(sent["store"])
+                self.assertEqual(sent["input"][0]["mime_type"], "video/mov")
+                self.assertEqual(sent["input"][0]["uri"], "https://file.example/abc")
+                self.assertEqual(sent["input"][1]["text"], "Look at this dog.")
+                result = {"type": "text", "text": json.dumps(expected)}
+                body = {"status": "completed", "steps": [{"type": "model_output", "content": [result]}]}
+            response = io.BytesIO(json.dumps(body).encode())
+            response.headers = headers
+            return response
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / "dog01.MOV"
+            video.write_bytes(b"test clip")
+            prompt = root / "prompt.txt"
+            prompt.write_text("Look at this dog.")
+            args = ["--video", str(video), "--prompt", str(prompt), "--out-dir", str(root / "v1")]
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}), patch("gemini_video.urlopen", fake_google), patch("gemini_video.time.sleep"):
+                main(args)
+                with self.assertRaises(SystemExit):
+                    main(args)  # Same run shouldn't send the video again.
+                raw = root / "v1/observations/dog01.json"
+                self.assertEqual(json.loads(raw.read_text()), expected)
+                main(["--clip-id", "dog01", "--observations", str(raw), "--out-dir", str(root / "replay")])
+            live = json.loads((root / "v1/dog01.json").read_text())
+            replay = json.loads((root / "replay/dog01.json").read_text())
+            self.assertEqual(live["events"], replay["events"])
+            self.assertEqual(live["run"]["prompt"], "Look at this dog.")
+            self.assertEqual(live["events"][0]["baseline_action"], "record_only")
+            self.assertEqual(live["events"][1]["baseline_action"], "alert_candidate")
+            self.assertEqual([method for method, url in calls], ["POST", "POST", "GET", "POST", "DELETE"])
+
+    def test_cleanup_if_response_is_unusable(self):
+        uploaded = {"name": "files/abc", "state": "ACTIVE", "uri": "https://file.example/abc"}
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "dog.mp4"
+            video.write_bytes(b"test clip")
+            for response in ({"status": "failed"}, {"status": "completed", "steps": []}):
+                with patch("gemini_video.upload", return_value=uploaded), patch("gemini_video.send", return_value=({}, response)) as api:
+                    with self.assertRaises(ValueError):
+                        gemini_video.analyze_video(video, "prompt", "model", "key")
+                    self.assertEqual(api.call_args[0][1], "DELETE")

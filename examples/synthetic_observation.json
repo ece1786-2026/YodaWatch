@@ -1,0 +1,15 @@
+{
+  "events": [
+    {
+      "behavior": "chewing", "start_seconds": 1, "end_seconds": 4,
+      "chewing_target": "toy", "visible_evidence": "The dog chews a rubber ball.",
+      "uncertainty_reason": null
+    },
+    {
+      "behavior": "chewing", "start_seconds": 8, "end_seconds": 12,
+      "chewing_target": "household objects", "visible_evidence": "The dog pulls stuffing from a sofa cushion with its teeth.",
+      "uncertainty_reason": null
+    }
+  ],
+  "limitations": "Handwritten example for software testing. No video was analysed."
+}

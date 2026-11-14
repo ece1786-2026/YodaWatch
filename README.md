@@ -19,6 +19,8 @@ For the command above, open:
 
 The clip ID defaults to the filename stem. Pass `--clip-id dog01` if you want a different ID. The model receives the video and prompt, not the original filename or any human label.
 
+Temporary HTTP 500, 502, 503 and 504 errors get up to two retries, after 2 and 4 seconds. The terminal shows which step failed. Video byte uploads stop on failure because the server may already have received part of the file. You can rerun after the service recovers.
+
 ## Try the monitoring agent
 
 ```sh

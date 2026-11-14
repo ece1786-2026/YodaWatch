@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,27 @@ from yodawatch import main
 
 
 class VideoTest(unittest.TestCase):
+    def test_temporary_analysis_failure_recovers(self):
+        error = HTTPError("https://example.test/interactions", 503, "Unavailable", {}, io.BytesIO(b""))
+        response = io.BytesIO(b'{"status": "completed"}')
+        response.headers = {}
+        with patch("gemini_video.urlopen", side_effect=[error, response]) as api, patch("gemini_video.time.sleep") as sleep:
+            headers, body = gemini_video.send("https://example.test/interactions", "POST", {}, {"input": "test"})
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(api.call_count, 2)
+        sleep.assert_called_once_with(2)
+        self.assertEqual(api.call_args_list[0][0][0].data, api.call_args_list[1][0][0].data)
+
+    def test_retries_are_bounded_and_uploads_are_not_replayed(self):
+        cases = [(503, None, 3), (403, None, 1), (503, io.BytesIO(b"video"), 1)]
+        for code, data, count in cases:
+            errors = [HTTPError("https://example.test", code, "Failure", {}, io.BytesIO(b"")) for _ in range(count)]
+            with patch("gemini_video.urlopen", side_effect=errors) as api, patch("gemini_video.time.sleep") as sleep:
+                with self.assertRaisesRegex(ValueError, "Gemini HTTP " + str(code)):
+                    gemini_video.send("https://example.test", "POST", {}, data)
+            self.assertEqual(api.call_count, count)
+            self.assertEqual(sleep.call_count, count - 1)
+
     def test_video_to_timeline_and_offline_replay(self):
         expected = json.loads(Path(__file__).with_name("examples").joinpath("synthetic_observation.json").read_text())
         calls = []

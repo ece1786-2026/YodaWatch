@@ -16,15 +16,36 @@ SCHEMA = Path(__file__).with_name("observation_schema.json")
 def send(url, method, headers, data=None):
     if isinstance(data, dict):
         data = json.dumps(data).encode("utf-8")
-    request = Request(url, data=data, headers=headers, method=method)
-    try:
-        with urlopen(request, timeout=180) as response:
-            body = response.read()
-            return response.headers, json.loads(body) if body.strip() else {}
-    except HTTPError as error:
-        hints = {400: "Check the input, model ID and API key.", 403: "Check API key permissions.",
-                 404: "Check the model ID.", 429: "Check your Gemini quota or try later."}
-        raise ValueError(f"Gemini HTTP {error.code}. " + hints.get(error.code, "Check the API service.")) from error
+    stage = "video upload"
+    if url.endswith("/interactions"):
+        stage = "model analysis"
+    elif method == "GET":
+        stage = "video processing check"
+    elif method == "DELETE":
+        stage = "uploaded file cleanup"
+
+    attempts = 3
+    if hasattr(data, "read"):
+        # A failed upload may already have received some bytes.
+        attempts = 1
+    for attempt in range(attempts):
+        request = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(request, timeout=180) as response:
+                body = response.read()
+                return response.headers, json.loads(body) if body.strip() else {}
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code in (500, 502, 503, 504) and attempt + 1 < attempts:
+                delay = 2 ** (attempt + 1)
+                print(f"Gemini HTTP {code} during {stage}; retrying in {delay}s ({attempt + 1}/2)...", file=sys.stderr)
+                time.sleep(delay)
+                continue
+            hints = {400: "Check the input, model ID and API key.", 403: "Check API key permissions.",
+                     404: "Check the model ID.", 429: "Check your Gemini quota or try later.",
+                     503: "Gemini is temporarily unavailable. Try again later."}
+            raise ValueError(f"Gemini HTTP {code} during {stage}. " + hints.get(code, "Check the API service.")) from error
 
 
 def upload(video, mime, key):

@@ -1,9 +1,10 @@
 import io
 import json
 import os
+import socket
 import tempfile
 import unittest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,36 @@ from yodawatch import main
 
 
 class VideoTest(unittest.TestCase):
+    def test_analysis_timeout_recovers(self):
+        errors = [socket.timeout("read timed out"), URLError(socket.timeout("connection timed out"))]
+        for error in errors:
+            response = io.BytesIO(b'{"status": "completed"}')
+            response.headers = {}
+            with patch("gemini_video.urlopen", side_effect=[error, response]) as api, patch("gemini_video.time.sleep"):
+                headers, body = gemini_video.send("https://example.test/interactions", "POST", {}, {"input": "test"})
+            self.assertEqual(body["status"], "completed")
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(api.call_args[1]["timeout"], 300)
+
+    def test_timeout_limit_and_step_are_reported(self):
+        cases = [
+            ("https://example.test/interactions", {}, 3, "model analysis"),
+            ("https://example.test/upload", io.BytesIO(b"clip"), 1, "video byte upload")
+        ]
+        for url, data, attempts, stage in cases:
+            with patch("gemini_video.urlopen", side_effect=socket.timeout("read timed out")) as api, patch("gemini_video.time.sleep"):
+                with self.assertRaisesRegex(ValueError, "Timeout during " + stage):
+                    gemini_video.send(url, "POST", {}, data)
+            self.assertEqual(api.call_count, attempts)
+
+    def test_certificate_error_is_not_retried(self):
+        error = URLError("CERTIFICATE_VERIFY_FAILED")
+        with patch("gemini_video.urlopen", side_effect=error) as api, patch("gemini_video.time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "Connection failed during upload session setup"):
+                gemini_video.send("https://example.test/upload", "POST", {})
+        api.assert_called_once()
+        sleep.assert_not_called()
+
     def test_temporary_analysis_failure_recovers(self):
         error = HTTPError("https://example.test/interactions", 503, "Unavailable", {}, io.BytesIO(b""))
         response = io.BytesIO(b'{"status": "completed"}')

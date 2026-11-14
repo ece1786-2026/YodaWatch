@@ -21,6 +21,8 @@ The clip ID defaults to the filename stem. Pass `--clip-id dog01` if you want a 
 
 Temporary HTTP 500, 502, 503 and 504 errors get up to two retries, after 2 and 4 seconds. The terminal shows which step failed. Video byte uploads stop on failure because the server may already have received part of the file. You can rerun after the service recovers.
 
+Upload and model requests allow 300 seconds per attempt. Other requests allow 60 seconds. Timeouts on setup, processing checks and model requests also get up to two retries. Progress messages distinguish upload setup, video transfer, processing and model analysis. A timeout can occur after the service has accepted a request, so a retried model request may consume additional quota.
+
 ## Try the monitoring agent
 
 ```sh

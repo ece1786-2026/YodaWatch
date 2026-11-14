@@ -1,10 +1,11 @@
 """Send one clip to Gemini and return its observations."""
 import json
+import socket
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -16,9 +17,11 @@ SCHEMA = Path(__file__).with_name("observation_schema.json")
 def send(url, method, headers, data=None):
     if isinstance(data, dict):
         data = json.dumps(data).encode("utf-8")
-    stage = "video upload"
+    stage = "upload session setup"
+    timeout = 60
     if url.endswith("/interactions"):
         stage = "model analysis"
+        timeout = 300
     elif method == "GET":
         stage = "video processing check"
     elif method == "DELETE":
@@ -28,10 +31,12 @@ def send(url, method, headers, data=None):
     if hasattr(data, "read"):
         # A failed upload may already have received some bytes.
         attempts = 1
+        stage = "video byte upload"
+        timeout = 300
     for attempt in range(attempts):
         request = Request(url, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=180) as response:
+            with urlopen(request, timeout=timeout) as response:
                 body = response.read()
                 return response.headers, json.loads(body) if body.strip() else {}
         except HTTPError as error:
@@ -46,10 +51,20 @@ def send(url, method, headers, data=None):
                      404: "Check the model ID.", 429: "Check your Gemini quota or try later.",
                      503: "Gemini is temporarily unavailable. Try again later."}
             raise ValueError(f"Gemini HTTP {code} during {stage}. " + hints.get(code, "Check the API service.")) from error
+        except (socket.timeout, URLError) as error:
+            if isinstance(error, URLError) and not isinstance(error.reason, socket.timeout):
+                raise ValueError(f"Connection failed during {stage}: {error.reason}") from error
+            if attempt + 1 < attempts:
+                delay = 2 ** (attempt + 1)
+                print(f"Timeout during {stage}; retrying in {delay}s ({attempt + 1}/2)...", file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise ValueError(f"Timeout during {stage} after {attempts} attempt(s), with a {timeout}s timeout per attempt.") from error
 
 
 def upload(video, mime, key):
     size = str(video.stat().st_size)
+    print("Creating Gemini upload session...", flush=True)
     headers = {"x-goog-api-key": key, "Content-Type": "application/json",
                "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
                "X-Goog-Upload-Header-Content-Length": size, "X-Goog-Upload-Header-Content-Type": mime}
@@ -60,11 +75,13 @@ def upload(video, mime, key):
         raise ValueError("Gemini did not return an upload URL.")
     headers = {"Content-Length": size, "Content-Type": mime, "X-Goog-Upload-Offset": "0",
                "X-Goog-Upload-Command": "upload, finalize"}
+    print(f"Uploading video ({int(size) / 1024 / 1024:.1f} MB)...", flush=True)
     with video.open("rb") as stream:
         _, body = send(url, "POST", headers, stream)
     file = body.get("file", {})
     if not file.get("name"):
         raise ValueError("Gemini did not confirm the upload.")
+    print("Video uploaded.", flush=True)
     return file
 
 
@@ -86,6 +103,7 @@ def ask_json(parts, schema, model, key):
     body = {"model": model, "store": False, "input": parts,
             "response_format": {"type": "text", "mime_type": "application/json", "schema": schema}}
     headers = {"x-goog-api-key": key, "Content-Type": "application/json", "Api-Revision": "2026-05-20"}
+    print("Waiting for Gemini model response...", flush=True)
     _, result = send(BASE + "/v1beta/interactions", "POST", headers, body)
     return read_observations(result)
 
@@ -100,11 +118,14 @@ def ready_video(video, key):
     auth = {"x-goog-api-key": key}
     try:
         deadline = time.monotonic() + 300
+        print("Waiting for Gemini video processing...", flush=True)
         while file.get("state") in (None, "PROCESSING", "STATE_UNSPECIFIED") and time.monotonic() < deadline:
             time.sleep(2)
             _, file = send(file_url, "GET", auth)
         if file.get("state") != "ACTIVE" or not file.get("uri"):
             raise ValueError("Video did not become ready: " + str(file.get("state")))
+
+        print("Video ready for analysis.", flush=True)
 
         part = {"type": "video", "uri": file["uri"], "mime_type": mime}
         duration = file.get("videoMetadata", {}).get("videoDuration")

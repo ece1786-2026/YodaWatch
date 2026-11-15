@@ -3,8 +3,15 @@ from yodawatch import build_timeline
 
 
 def observed(behavior, **fields):
-    return {"behavior": behavior, "start_seconds": 1, "end_seconds": 4,
-            "visible_evidence": "Example visual cue", **fields}
+    # Make a small event that each test can adjust.
+    event = {
+        "behavior": behavior,
+        "start_seconds": 1,
+        "end_seconds": 4,
+        "visible_evidence": "Example visual cue"
+    }
+    event.update(fields)
+    return event
 
 
 class TimelineTest(unittest.TestCase):
@@ -17,8 +24,13 @@ class TimelineTest(unittest.TestCase):
             observed("chewing", chewing_target="unknown targets"),
         ]
         result = build_timeline("case-1", {"events": events})
-        self.assertEqual([e["baseline_action"] for e in result["events"]],
-                         ["record_only", "alert_candidate", "alert_candidate", "review", "review"])
+        actions = []
+        for event in result["events"]:
+            actions.append(event["baseline_action"])
+        self.assertEqual(
+            actions,
+            ["record_only", "alert_candidate", "alert_candidate", "review", "review"]
+        )
 
     def test_no_detection_is_valid_but_a_reversed_interval_is_not(self):
         self.assertEqual(build_timeline("rest", {"events": []})["events"], [])

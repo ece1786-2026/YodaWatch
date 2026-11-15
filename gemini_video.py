@@ -10,15 +10,22 @@ from urllib.request import Request, urlopen
 
 
 BASE = "https://generativelanguage.googleapis.com"
-FORMATS = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mov", ".webm": "video/webm"}
+FORMATS = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/mov",
+    ".webm": "video/webm"
+}
 SCHEMA = Path(__file__).with_name("observation_schema.json")
 
 
 def send(url, method, headers, data=None):
+    # The API expects JSON bytes for a normal request.
     if isinstance(data, dict):
         data = json.dumps(data).encode("utf-8")
     stage = "upload session setup"
     timeout = 60
+    # Video uploads and model responses can take longer.
     if url.endswith("/interactions"):
         stage = "model analysis"
         timeout = 300
@@ -38,19 +45,28 @@ def send(url, method, headers, data=None):
         try:
             with urlopen(request, timeout=timeout) as response:
                 body = response.read()
-                return response.headers, json.loads(body) if body.strip() else {}
+                result = {}
+                if body.strip():
+                    result = json.loads(body)
+                return response.headers, result
         except HTTPError as error:
             code = error.code
             error.close()
+            # Retry temporary server errors with a short wait.
             if code in (500, 502, 503, 504) and attempt + 1 < attempts:
                 delay = 2 ** (attempt + 1)
                 print(f"Gemini HTTP {code} during {stage}; retrying in {delay}s ({attempt + 1}/2)...", file=sys.stderr)
                 time.sleep(delay)
                 continue
-            hints = {400: "Check the input, model ID and API key.", 403: "Check API key permissions.",
-                     404: "Check the model ID.", 429: "Check your Gemini quota or try later.",
-                     503: "Gemini is temporarily unavailable. Try again later."}
-            raise ValueError(f"Gemini HTTP {code} during {stage}. " + hints.get(code, "Check the API service.")) from error
+            hints = {
+                400: "Check the input, model ID and API key.",
+                403: "Check API key permissions.",
+                404: "Check the model ID.",
+                429: "Check your Gemini quota or try later.",
+                503: "Gemini is temporarily unavailable. Try again later."
+            }
+            hint = hints.get(code, "Check the API service.")
+            raise ValueError(f"Gemini HTTP {code} during {stage}. " + hint) from error
         except (socket.timeout, URLError) as error:
             if isinstance(error, URLError) and not isinstance(error.reason, socket.timeout):
                 raise ValueError(f"Connection failed during {stage}: {error.reason}") from error
@@ -65,16 +81,26 @@ def send(url, method, headers, data=None):
 def upload(video, mime, key):
     size = str(video.stat().st_size)
     print("Creating Gemini upload session...", flush=True)
-    headers = {"x-goog-api-key": key, "Content-Type": "application/json",
-               "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
-               "X-Goog-Upload-Header-Content-Length": size, "X-Goog-Upload-Header-Content-Type": mime}
+    # Ask Google where to send the video bytes.
+    headers = {
+        "x-goog-api-key": key,
+        "Content-Type": "application/json",
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": size,
+        "X-Goog-Upload-Header-Content-Type": mime
+    }
     response_headers, _ = send(BASE + "/upload/v1beta/files", "POST", headers,
                                {"file": {"display_name": "dog-clip"}})
     url = response_headers.get("X-Goog-Upload-URL")
     if not url:
         raise ValueError("Gemini did not return an upload URL.")
-    headers = {"Content-Length": size, "Content-Type": mime, "X-Goog-Upload-Offset": "0",
-               "X-Goog-Upload-Command": "upload, finalize"}
+    headers = {
+        "Content-Length": size,
+        "Content-Type": mime,
+        "X-Goog-Upload-Offset": "0",
+        "X-Goog-Upload-Command": "upload, finalize"
+    }
     print(f"Uploading video ({int(size) / 1024 / 1024:.1f} MB)...", flush=True)
     with video.open("rb") as stream:
         _, body = send(url, "POST", headers, stream)
@@ -88,6 +114,7 @@ def upload(video, mime, key):
 def read_observations(result):
     if result.get("status") != "completed":
         raise ValueError("Gemini did not complete the analysis: " + str(result.get("status")))
+    # Read the last model output, skipping earlier steps.
     for step in reversed(result.get("steps", [])):
         if step.get("type") == "model_output":
             text = ""
@@ -100,14 +127,28 @@ def read_observations(result):
 
 
 def ask_json(parts, schema, model, key):
-    body = {"model": model, "store": False, "input": parts,
-            "response_format": {"type": "text", "mime_type": "application/json", "schema": schema}}
-    headers = {"x-goog-api-key": key, "Content-Type": "application/json", "Api-Revision": "2026-05-20"}
+    # Use the same JSON request for perception and agent decisions.
+    body = {
+        "model": model,
+        "store": False,
+        "input": parts,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": schema
+        }
+    }
+    headers = {
+        "x-goog-api-key": key,
+        "Content-Type": "application/json",
+        "Api-Revision": "2026-05-20"
+    }
     print("Waiting for Gemini model response...", flush=True)
     _, result = send(BASE + "/v1beta/interactions", "POST", headers, body)
     return read_observations(result)
 
 
+# Let the main program use the video inside a "with" block.
 @contextmanager
 def ready_video(video, key):
     mime = FORMATS.get(video.suffix.lower())
@@ -119,6 +160,7 @@ def ready_video(video, key):
     try:
         deadline = time.monotonic() + 300
         print("Waiting for Gemini video processing...", flush=True)
+        # Uploading is done, but Google may still be processing it.
         while file.get("state") in (None, "PROCESSING", "STATE_UNSPECIFIED") and time.monotonic() < deadline:
             time.sleep(2)
             _, file = send(file_url, "GET", auth)
@@ -129,6 +171,7 @@ def ready_video(video, key):
 
         part = {"type": "video", "uri": file["uri"], "mime_type": mime}
         duration = file.get("videoMetadata", {}).get("videoDuration")
+        # Give the video to the caller, then run the cleanup below.
         yield part, duration
     finally:
         # We only need the uploaded copy for this run.

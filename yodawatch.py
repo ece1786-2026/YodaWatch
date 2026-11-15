@@ -13,8 +13,9 @@ from monitoring_agent import monitor
 
 
 def baseline_action(event):
-    # Proposed actions for comparison with the monitoring agent. No notification is sent.
-    if event.get("uncertainty_reason") or not str(event.get("visible_evidence") or "").strip():
+    # Keep a simple rule result to compare with the agent.
+    evidence = str(event.get("visible_evidence") or "").strip()
+    if event.get("uncertainty_reason") or not evidence:
         return "review"
     if event["behavior"] == "suspected vomiting":
         return "alert_candidate"
@@ -33,22 +34,41 @@ def build_timeline(clip_id, observations, video=None):
     if not isinstance(observations, dict) or not isinstance(observations.get("events"), list):
         raise ValueError("expected an object containing an events array")
     timeline = []
-    for i, event in enumerate(observations["events"], 1):
-        if not isinstance(event, dict) or not isinstance(event.get("behavior"), str) or not event["behavior"].strip():
-            raise ValueError(f"event {i}: missing behavior")
-        start, end = event.get("start_seconds"), event.get("end_seconds")
-        if not all(type(t) in (float, int) and math.isfinite(t) for t in (start, end)) or not 0 <= start < end:
-            raise ValueError(f"event {i}: invalid time interval")
-        timeline.append({**event, "baseline_action": baseline_action(event)})
-    timeline.sort(key=lambda e: e["start_seconds"])
-    return {"clip_id": clip_id, "video": video, "events": timeline,
-            "limitations": observations.get("limitations")}
+    for number, event in enumerate(observations["events"], 1):
+        if not isinstance(event, dict):
+            raise ValueError(f"event {number}: missing behavior")
+        behavior = event.get("behavior")
+        if not isinstance(behavior, str) or not behavior.strip():
+            raise ValueError(f"event {number}: missing behavior")
+
+        # Check the times before adding the event.
+        start = event.get("start_seconds")
+        end = event.get("end_seconds")
+        for value in (start, end):
+            if type(value) not in (float, int) or not math.isfinite(value):
+                raise ValueError(f"event {number}: invalid time interval")
+        if not 0 <= start < end:
+            raise ValueError(f"event {number}: invalid time interval")
+
+        # Copy it so the original model output stays available.
+        saved_event = event.copy()
+        saved_event["baseline_action"] = baseline_action(event)
+        timeline.append(saved_event)
+
+    timeline.sort(key=lambda event: event["start_seconds"])
+    return {
+        "clip_id": clip_id,
+        "video": video,
+        "events": timeline,
+        "limitations": observations.get("limitations")
+    }
 
 
 def save_json(dest, value):
     payload = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
+        # "x" creates a new file instead of replacing an old result.
         with dest.open("x", encoding="utf-8") as output:
             output.write(payload)
     except FileExistsError:
@@ -80,8 +100,11 @@ def main(argv=None):
             raise ValueError("Pass a --clip-id containing only letters, digits, underscores or hyphens.")
         dest = args.out_dir / (clip_id + ".json")
         raw = args.out_dir / "observations" / (clip_id + ".json")
-        video_path = str(args.video.resolve()) if args.video else None
+        video_path = None
+        if args.video:
+            video_path = str(args.video.resolve())
         if args.observations:
+            # Saved observations let us test the rules offline.
             observations = json.loads(args.observations.read_text(encoding="utf-8"))
             record = build_timeline(clip_id, observations, video_path)
         else:
@@ -98,14 +121,20 @@ def main(argv=None):
             if not key:
                 raise ValueError("Set GEMINI_API_KEY locally before running video analysis.")
             print(f"Sending one clip to Gemini ({args.model})...")
+            # This also cleans up the uploaded file when the block ends.
             with ready_video(args.video, key) as (part, duration):
                 observations = observe(part, prompt, args.model, key)
+                # Save the first pass before asking the agent to decide.
                 save_json(raw, observations)
                 record = build_timeline(clip_id, observations, video_path)
                 if args.agent:
                     monitor(record, part, duration, args.model, key)
                     print("Monitoring agent:", record["agent_run"]["status"])
-            record["run"] = {"model": args.model, "prompt_file": args.prompt.name, "prompt": prompt}
+            record["run"] = {
+                "model": args.model,
+                "prompt_file": args.prompt.name,
+                "prompt": prompt
+            }
             print(f"Gemini observations: {raw}")
         save_json(dest, record)
     except (ValueError, OSError) as exc:

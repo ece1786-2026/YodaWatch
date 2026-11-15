@@ -14,12 +14,18 @@ def decision(number, action):
 
 
 def observation():
-    return {"behavior": "chewing", "start_seconds": 4, "end_seconds": 8,
-            "chewing_target": "unknown", "visible_evidence": "The dog bites an object."}
+    return {
+        "behavior": "chewing",
+        "start_seconds": 4,
+        "end_seconds": 8,
+        "chewing_target": "unknown",
+        "visible_evidence": "The dog bites an object."
+    }
 
 
 class AgentTest(unittest.TestCase):
     def test_video_review_updates_one_event(self):
+        # Ask for two reviews to check that only one is allowed.
         raw = {"events": [observation(), observation()]}
         plan = {"decisions": [decision(1, "review_clip"), decision(2, "review_clip")]}
         finding = {"finding": "ordinary_activity", "evidence": "The dog bites a toy."}
@@ -27,6 +33,7 @@ class AgentTest(unittest.TestCase):
         requests = []
 
         def send(url, method, headers, body=None):
+            # Return fake replies instead of calling Gemini.
             if method == "DELETE":
                 requests.append(method)
                 return {}, {}
@@ -39,14 +46,17 @@ class AgentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             video = Path(folder) / "dog.mp4"
             video.write_bytes(b"test")
-            with patch.dict(os.environ, {"GEMINI_API_KEY": "test"}), patch("gemini_video.upload", return_value=file) as upload, patch("gemini_video.send", send):
-                main(["--video", str(video), "--out-dir", folder, "--agent"])
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test"}):
+                with patch("gemini_video.upload", return_value=file) as upload:
+                    with patch("gemini_video.send", send):
+                        main(["--video", str(video), "--out-dir", folder, "--agent"])
             upload.assert_called_once()
             result = json.loads((Path(folder) / "dog.json").read_text())
             saved = json.loads((Path(folder) / "observations/dog.json").read_text())
         self.assertEqual(saved, raw)
         self.assertEqual(len(requests), 4)
         self.assertEqual(requests[3], "DELETE")
+        # The review should reuse the upload and use the right time window.
         window = requests[2][0]
         self.assertEqual(requests[0][0]["uri"], window["uri"])
         self.assertEqual(window["processing"], {"type": "static", "start_offset": "2.000000s",
@@ -71,6 +81,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(timeline["events"][0]["agent_decision"]["action"], "alert_candidate")
 
     def test_failures_stay_uncertain(self):
+        # An API failure should leave the event uncertain.
         cases = [
             ([{"decisions": []}], "planner_failed"),
             ([{"decisions": [decision(1, "review_clip")]}, OSError("Network unavailable")], "review_failed")

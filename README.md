@@ -49,6 +49,23 @@ python3 yodawatch.py --clip-id dog01 --observations outputs/v1/observations/dog0
 
 Compare each version with your own labels; keep the final test clips separate. A clear toy or food chewing event is recorded, a household chewing or suspected vomiting event is a candidate for an alert, and an uncertain event goes to review.
 
+## Evaluation and Error Analysis
+
+Run these commands from the repository root after generating model predictions
+and preparing manual annotations.
+
+```powershell
+py evaluation.py --predictions ./outputs/agent-v1 --labels ./labels --output agent_metrics.json
+py error_analysis.py --predictions ./outputs/agent-v1 --labels ./labels --output agent_errors.json
+```
+Put your manual labels in the `labels` folder. Each label needs the same
+`clip_id` as its prediction in `outputs/agent-v1`. Use `"events": []` if
+you didn't see any chewing or suspected vomiting in the clip.
+
+Both scripts run offline. Events match if the behaviour is the same and
+the temporal IoU is at least 0.5. `agent_metrics.json` gives the scores, and
+`agent_errors.json` shows which events were missed or incorrectly detected.
+
 ## Offline example and tests
 
 ```sh
@@ -61,3 +78,6 @@ The demo uses handwritten observations, not a model prediction or an evaluation 
 Keep raw recordings, private observations, run outputs and API keys out of Git. Only share material for which the team has appropriate permission.
 
 Google API reference: [video input](https://ai.google.dev/gemini-api/docs/video-understanding) and [structured output](https://ai.google.dev/gemini-api/docs/structured-output).
+
+
+

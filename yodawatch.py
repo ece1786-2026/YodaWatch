@@ -21,6 +21,8 @@ def baseline_action(event):
         return "review"
     if event["behavior"] == "suspected vomiting":
         return "alert_candidate"
+    if event["behavior"] == "furniture_scratching":
+        return "alert_candidate"
     if event["behavior"] == "chewing":
         target = event.get("chewing_target")
         if target in ("household object", "household objects"):
@@ -363,7 +365,7 @@ def main(argv=None):
     parser.add_argument("--observations", type=Path, help="import JSON offline; no video is uploaded")
     parser.add_argument("--video", type=Path, help="send this video to Google unless --observations is given")
     parser.add_argument("--model", default="gemini-3.8-flash")
-    parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v1.txt")
+    parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v2.txt")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--agent", action="store_true", help="let Gemini request one focused visual review")
     parser.add_argument(

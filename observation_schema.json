@@ -6,7 +6,7 @@
       "items": {
         "type": "object",
         "properties": {
-          "behavior": {"type": "string", "enum": ["chewing", "suspected vomiting"]},
+          "behavior": {"type": "string", "enum": ["chewing", "suspected vomiting", "furniture_scratching"]},
           "start_seconds": {"type": "number", "minimum": 0},
           "end_seconds": {"type": "number", "minimum": 0},
           "chewing_target": {"type": ["string", "null"]},

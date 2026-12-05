@@ -32,6 +32,7 @@ PLAN_SCHEMA = {
 FINDINGS = {
     "household_chewing": "alert_candidate",
     "suspected_vomiting": "alert_candidate",
+    "furniture_scratching": "alert_candidate",
     "ordinary_activity": "record_only",
     "unclear": "uncertain"
 }
@@ -96,8 +97,8 @@ def monitor(timeline, video_part, duration, model, key, defer_review=False):
     timeline["agent_run"] = run
     if not events:
         return
-    policy = (PROMPTS / "monitor_v1.txt").read_text(encoding="utf-8")
-    review_prompt = (PROMPTS / "review_v1.txt").read_text(encoding="utf-8")
+    policy = (PROMPTS / "monitor_v2.txt").read_text(encoding="utf-8")
+    review_prompt = (PROMPTS / "review_v2.txt").read_text(encoding="utf-8")
     run["status"] = "completed"
     run["plan_calls"] = 1
     run["policy"] = policy

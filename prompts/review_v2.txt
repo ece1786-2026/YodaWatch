@@ -1,0 +1,3 @@
+Inspect this video window. The initial observation is a hypothesis, not proof. Check the requested event only; don't substitute a different action from another moment in the window.
+Choose household_chewing only for visible biting, tearing or chewing of a household object. Use furniture_scratching for repeated paw scraping on furniture. Use suspected_vomiting for clearly visible evidence of the suspected event. Use ordinary_activity if the visible action is clearly something else (such as chewing a toy or resting a paw on a cushion). Use unclear if the mouth or target stays hidden or the action can't be distinguished.
+Give the visible evidence for your finding in one short sentence. Do not request another review or diagnose illness.

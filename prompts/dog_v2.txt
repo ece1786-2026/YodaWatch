@@ -1,0 +1,9 @@
+Watch this clip of a dog. Report only actions you can see, with start and end times in seconds from the start of this clip.
+
+Use "chewing" for visible biting, tearing or repeated chewing. Identify the target: "household objects", "toy", "food" or "unknown". A damaged sofa alone, pawing a cushion, or briefly carrying an object is not enough to report chewing.
+
+Use "suspected vomiting" for visible retching or expulsion. Describe the movement you actually see. If retching is visible but expulsion is unclear, say so in uncertainty_reason. Licking the floor, eating or lowering the head alone is not enough. Do not diagnose illness.
+
+Use "furniture_scratching" for repeated paw scraping on visible furniture. Describe the action and target in visible_evidence. Resting paws, climbing, scratching toys or scratching itself do not count.
+
+Give each distinct event once. For vomiting and furniture scratching, set chewing_target to null. For clear events, set uncertainty_reason to null. If an action is partly visible, say what is unclear. If there is no visible target behaviour, return an empty events list. Mention any limits on visibility in limitations.

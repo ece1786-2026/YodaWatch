@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from gemini_video import observe, ready_video
+from gemini_video import observe, observe_windows, ready_video
 from monitoring_agent import monitor
 
 
@@ -26,6 +26,65 @@ def baseline_action(event):
         if target not in ("toy", "toys", "food"):
             return "review"
     return "record_only"
+
+
+def merge_window_observations(windows):
+    """Add each window start time to its events and merge duplicates."""
+    merged = []
+    limitations = []
+    for window in windows:
+        offset = window["start_seconds"]
+        duration = window["end_seconds"] - offset
+        observations = window["observations"]
+        events = build_timeline("window", observations)["events"]
+        if observations.get("limitations"):
+            limitations.append(f'{offset:g}s: {observations["limitations"]}')
+
+        matches = []
+        match_counts = {}
+        for event in events:
+            event.pop("baseline_action")
+            if event["end_seconds"] > duration + 1e-6:
+                raise ValueError(f"Window at {offset:g}s returned a timestamp outside its bounds.")
+            event["start_seconds"] += offset
+            event["end_seconds"] = min(event["end_seconds"] + offset, window["end_seconds"])
+            if event["start_seconds"] >= event["end_seconds"]:
+                raise ValueError(f"Window at {offset:g}s returned an empty event.")
+            candidates = []
+            for index, earlier in enumerate(merged):
+                same_behavior = earlier["behavior"] == event["behavior"]
+                same_target = earlier.get("chewing_target") == event.get("chewing_target")
+                overlaps = (
+                    earlier["start_seconds"] < event["end_seconds"]
+                    and event["start_seconds"] < earlier["end_seconds"]
+                )
+                if same_behavior and same_target and overlaps:
+                    candidates.append(index)
+                    match_counts[index] = match_counts.get(index, 0) + 1
+            matches.append(candidates)
+
+        # Keep events separate if either side has more than one match.
+        for event, candidates in zip(events, matches):
+            single_match = len(candidates) == 1 and match_counts[candidates[0]] == 1
+            if not single_match:
+                merged.append(event)
+                continue
+            earlier = merged[candidates[0]]
+            earlier["start_seconds"] = min(earlier["start_seconds"], event["start_seconds"])
+            earlier["end_seconds"] = max(earlier["end_seconds"], event["end_seconds"])
+            for field in ("visible_evidence", "uncertainty_reason"):
+                values = []
+                for value in (earlier.get(field), event.get(field)):
+                    if value and value not in values:
+                        values.append(value)
+                if values:
+                    earlier[field] = " | ".join(values)
+
+    return {
+        "events": sorted(merged, key=lambda event: event["start_seconds"]),
+        "limitations": " | ".join(limitations),
+        "windows": windows
+    }
 
 
 def build_timeline(clip_id, observations, video=None):
@@ -85,8 +144,15 @@ def main(argv=None):
     parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v1.txt")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--agent", action="store_true", help="let Gemini request one focused visual review")
+    parser.add_argument(
+        "--splitvideo",
+        action="store_true",
+        help="analyze video in windows of 12 seconds and merge duplicate events",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.splitvideo and args.observations:
+            raise ValueError("--splitvideo requires live video analysis.")
         if args.agent and args.observations:
             raise ValueError("--agent requires live video analysis; --observations runs offline.")
         if args.video and not args.video.is_file():
@@ -123,7 +189,11 @@ def main(argv=None):
             print(f"Sending one clip to Gemini ({args.model})...")
             # This also cleans up the uploaded file when the block ends.
             with ready_video(args.video, key) as (part, duration):
-                observations = observe(part, prompt, args.model, key)
+                if args.splitvideo:
+                    windows = observe_windows(part, duration, prompt, args.model, key)
+                    observations = merge_window_observations(windows)
+                else:
+                    observations = observe(part, prompt, args.model, key)
                 # Save the first pass before asking the agent to decide.
                 save_json(raw, observations)
                 record = build_timeline(clip_id, observations, video_path)

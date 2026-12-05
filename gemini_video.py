@@ -1,5 +1,6 @@
 """Send one clip to Gemini and return its observations."""
 import json
+import math
 import socket
 import sys
 import time
@@ -184,6 +185,44 @@ def ready_video(video, key):
 def observe(part, prompt, model, key):
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     return ask_json([part, {"type": "text", "text": prompt}], schema, model, key)
+
+
+def observe_windows(part, duration, prompt, model, key):
+    """Analyze the uploaded video in windows of 12 seconds with 2 seconds of overlap."""
+    if not isinstance(duration, str) or not duration.endswith("s"):
+        raise ValueError("Windowed analysis requires video duration metadata.")
+    seconds = float(duration[:-1])
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Windowed analysis requires a positive video duration.")
+
+    windows = []
+    start = 0
+    while start < seconds:
+        end = min(start + 12, seconds)
+        if start == 0 and end == seconds:
+            window_part = part
+            window_prompt = prompt
+        else:
+            window_part = part.copy()
+            window_part["processing"] = {
+                "type": "static",
+                "start_offset": f"{start}s",
+                "end_offset": f"{end:.9f}".rstrip("0").rstrip(".") + "s"
+            }
+            window_prompt = (
+                prompt + "\nReturn seconds relative to the start of the supplied window. "
+                f"Use 0 for the first frame and keep all timestamps within 0 to {end - start:g}."
+            )
+        print(f"Analyzing video window {start:g}-{end:g}s...")
+        windows.append({
+            "start_seconds": start,
+            "end_seconds": end,
+            "observations": observe(window_part, window_prompt, model, key)
+        })
+        if end == seconds:
+            break
+        start += 10
+    return windows
 
 
 def analyze_video(video, prompt, model, key):

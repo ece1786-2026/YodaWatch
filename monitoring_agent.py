@@ -84,7 +84,7 @@ def read_plan(result, count):
     return by_id
 
 
-def monitor(timeline, video_part, duration, model, key):
+def monitor(timeline, video_part, duration, model, key, defer_review=False):
     events = timeline["events"]
     run = {
         "model": model,
@@ -122,47 +122,90 @@ def monitor(timeline, video_part, duration, model, key):
             event["agent_decision"] = {"action": "uncertain", "reason": "No usable agent decision."}
         return
 
+    # Give an explicit review request first choice of the one review slot.
+    review_number = None
+    for number in range(1, len(events) + 1):
+        if plan[number]["action"] == "review_clip":
+            review_number = number
+            break
+    if review_number is None:
+        for number, event in enumerate(events, 1):
+            action = plan[number]["action"]
+            blocked_alert = action == "alert_candidate" and event["baseline_action"] != "alert_candidate"
+            if action == "uncertain" or blocked_alert:
+                review_number = number
+                break
+
     for number, event in enumerate(events, 1):
         choice = plan[number]
         action = choice["action"]
         reason = choice["reason"]
+        trigger = "agent_request"
+        if action == "uncertain":
+            action = "review_clip"
+            trigger = "uncertain_decision"
+        elif action == "alert_candidate" and event["baseline_action"] != "alert_candidate":
+            action = "review_clip"
+            trigger = "insufficient_first_pass_evidence"
         if action != "review_clip":
-            if action == "alert_candidate" and event["baseline_action"] != "alert_candidate":
-                action = "uncertain"
-                reason = "First-pass evidence does not support an alert without review."
             event["agent_decision"] = {"action": action, "reason": reason}
             continue
         # Only one event can use the extra video review.
-        if run["review"] is not None:
-            event["agent_decision"] = {"action": "uncertain", "reason": "Clip review budget already used."}
-            continue
-        trace = {"tool": "review_clip", "event_id": number, "request_reason": reason}
-        run["review"] = trace
-        try:
-            start, end = review_window(event, duration)
-            trace["start_seconds"] = start
-            trace["end_seconds"] = end
-            trace["fps"] = 3
-            window = video_part.copy()
-            window["processing"] = {
-                "type": "static",
-                "start_offset": f"{start:.6f}s",
-                "end_offset": f"{end:.6f}s",
-                "fps": 3
+        if number != review_number:
+            event["agent_decision"] = {
+                "action": "uncertain",
+                "reason": "Another event has priority for the single video review."
             }
-            question = review_prompt + "\nInitial observation: " + json.dumps(inputs[number - 1])
-            run["review_calls"] += 1
-            result = ask_json([window, {"type": "text", "text": question}], REVIEW_SCHEMA, model, key)
-            if not isinstance(result, dict) or result.get("finding") not in list(FINDINGS):
-                raise ValueError("Invalid review finding.")
-            evidence = result.get("evidence")
-            if not isinstance(evidence, str) or not evidence.strip():
-                raise ValueError("Review returned no evidence.")
-            finding = result["finding"]
-            trace["finding"] = finding
-            # Update this event instead of adding it a second time.
-            event["agent_decision"] = {"action": FINDINGS[finding], "finding": finding, "reason": evidence}
-        except (OSError, ValueError) as error:
-            run.update(status="review_failed")
-            trace["error"] = str(error)
-            event["agent_decision"] = {"action": "uncertain", "reason": "Could not verify the event."}
+            continue
+        trace = {"tool": "review_clip", "event_id": number, "request_reason": reason,
+                 "trigger": trigger, "initial_action": choice["action"], "status": "pending"}
+        run["review"] = trace
+        run["status"] = "review_pending"
+        event["agent_decision"] = {"action": "review_pending", "reason": "Waiting for visual review."}
+
+    if run["review"] is not None and not defer_review:
+        review_event(timeline, video_part, duration, model, key)
+
+
+def review_event(timeline, video_part, duration, model, key):
+    """Finish the one review selected by the monitoring agent."""
+    run = timeline["agent_run"]
+    trace = run["review"]
+    number = trace["event_id"]
+    event = timeline["events"][number - 1]
+    try:
+        start, end = review_window(event, duration)
+        trace["start_seconds"] = start
+        trace["end_seconds"] = end
+        trace["fps"] = 3
+        window = video_part.copy()
+        window["processing"] = {
+            "type": "static",
+            "start_offset": f"{start:.6f}s",
+            "end_offset": f"{end:.6f}s",
+            "fps": 3
+        }
+        observation = {"event_id": number}
+        for field in ("start_seconds", "end_seconds", "behavior", "chewing_target", "visible_evidence", "uncertainty_reason"):
+            observation[field] = event.get(field)
+        question = run["review_prompt"] + "\nInitial observation: " + json.dumps(observation)
+        run["review_calls"] += 1
+        print(f"[REVIEW] Checking event {number}, video {start:g}-{end:g}s...", flush=True)
+        result = ask_json([window, {"type": "text", "text": question}], REVIEW_SCHEMA, model, key)
+        if not isinstance(result, dict) or result.get("finding") not in list(FINDINGS):
+            raise ValueError("Invalid review finding.")
+        evidence = result.get("evidence")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("Review returned no evidence.")
+        finding = result["finding"]
+        trace["finding"] = finding
+        trace["status"] = "completed"
+        run["status"] = "completed"
+        # Update this event instead of adding it a second time.
+        event["agent_decision"] = {"action": FINDINGS[finding], "finding": finding, "reason": evidence}
+    except (OSError, ValueError) as error:
+        run["status"] = "review_failed"
+        trace["status"] = "failed"
+        trace["error"] = str(error)
+        event["agent_decision"] = {"action": "uncertain", "reason": "Could not verify the event."}
+    return timeline

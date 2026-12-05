@@ -187,42 +187,52 @@ def observe(part, prompt, model, key):
     return ask_json([part, {"type": "text", "text": prompt}], schema, model, key)
 
 
-def observe_windows(part, duration, prompt, model, key):
-    """Analyze the uploaded video in windows of 12 seconds with 2 seconds of overlap."""
+def video_windows(duration, window_seconds=12, overlap_seconds=2):
+    """List the video ranges without sending any model requests."""
+    if not math.isfinite(window_seconds) or window_seconds <= 0:
+        raise ValueError("Window length must be positive.")
+    if not math.isfinite(overlap_seconds) or not 0 <= overlap_seconds < window_seconds:
+        raise ValueError("Overlap must be at least 0 and shorter than the window.")
     if not isinstance(duration, str) or not duration.endswith("s"):
         raise ValueError("Windowed analysis requires video duration metadata.")
     seconds = float(duration[:-1])
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Windowed analysis requires a positive video duration.")
-
     windows = []
     start = 0
     while start < seconds:
-        end = min(start + 12, seconds)
-        if start == 0 and end == seconds:
-            window_part = part
-            window_prompt = prompt
-        else:
-            window_part = part.copy()
-            window_part["processing"] = {
-                "type": "static",
-                "start_offset": f"{start}s",
-                "end_offset": f"{end:.9f}".rstrip("0").rstrip(".") + "s"
-            }
-            window_prompt = (
-                prompt + "\nReturn seconds relative to the start of the supplied window. "
-                f"Use 0 for the first frame and keep all timestamps within 0 to {end - start:g}."
-            )
-        print(f"Analyzing video window {start:g}-{end:g}s...")
-        windows.append({
-            "start_seconds": start,
-            "end_seconds": end,
-            "observations": observe(window_part, window_prompt, model, key)
-        })
+        end = min(start + window_seconds, seconds)
+        windows.append({"start_seconds": start, "end_seconds": end})
         if end == seconds:
             break
-        start += 10
+        start += window_seconds - overlap_seconds
     return windows
+
+
+def observe_window(part, window, prompt, model, key):
+    """Analyze one range using the shared upload."""
+    start = window["start_seconds"]
+    end = window["end_seconds"]
+    window_part = part.copy()
+    window_part["processing"] = {
+        "type": "static",
+        "start_offset": f"{start:g}s",
+        "end_offset": f"{end:.9f}".rstrip("0").rstrip(".") + "s"
+    }
+    window_prompt = (
+        prompt + "\nReturn seconds relative to the start of the supplied window. "
+        f"Use 0 for the first frame and keep all timestamps within 0 to {end - start:g}."
+    )
+    print(f"Analyzing video window {start:g}-{end:g}s...", flush=True)
+    result = window.copy()
+    result["observations"] = observe(window_part, window_prompt, model, key)
+    return result
+
+
+def observe_windows(part, duration, prompt, model, key, window_seconds=12, overlap_seconds=2):
+    """Keep a simple sequential helper for offline checks."""
+    for window in video_windows(duration, window_seconds, overlap_seconds):
+        yield observe_window(part, window, prompt, model, key)
 
 
 def analyze_video(video, prompt, model, key):

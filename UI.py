@@ -13,6 +13,13 @@ import streamlit as st
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+# Use the right format for each video player.
+VIDEO_FORMATS = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm"
+}
 QUESTIONS = {
     "Did my dog chew furniture?": ["household object", "household objects", "furniture"],
     "Did my dog chew a toy?": ["toy", "toys"],
@@ -75,9 +82,12 @@ def show_live_results(data, status, results):
                     st.text(event["visible_evidence"])
                 action = event_action(event)
                 if action == "alert_candidate":
-                    st.warning("Suggested alert")
+                    st.warning("ALERT")
                 elif action == "review_pending":
                     st.info("Review in progress")
+                elif action == "uncertain" and (event.get("agent_decision") or {}).get("finding") == "unclear":
+                    st.info("Still uncertain after AI review")
+                    st.caption("Please check the clip to confirm.")
                 elif action in ("uncertain", "review", "review_clip"):
                     st.info("Needs review")
                 else:
@@ -93,8 +103,8 @@ def run_monitor(video, filename):
     upload_path = Path(filename)
     stem = upload_path.stem
     suffix = upload_path.suffix.lower()
-    if not stem or suffix not in (".mp4", ".webm"):
-        raise ValueError("Choose a named MP4 or WebM recording.")
+    if not stem or suffix not in VIDEO_FORMATS:
+        raise ValueError("Choose a named MP4, MOV, M4V or WebM recording.")
     clip_id = re.sub(r"[^\w-]+", "_", stem)
     final_path = PROJECT_DIR / "output" / (stem + ".json")
 
@@ -111,9 +121,7 @@ def run_monitor(video, filename):
         player, timeline = st.columns([3, 2])
         with player:
             preview = st.empty()
-            video_type = "video/mp4"
-            if suffix == ".webm":
-                video_type = "video/webm"
+            video_type = VIDEO_FORMATS[suffix]
             preview.video(video, format=video_type)
         with timeline:
             results = st.empty()
@@ -264,9 +272,12 @@ def show_events(video, video_type, events):
                 if index in st.session_state["reviewed"]:
                     st.success("Reviewed")
                 elif action == "alert_candidate":
-                    st.warning("Suggested alert")
+                    st.warning("ALERT")
                 elif action == "review_pending":
                     st.info("Review in progress")
+                elif action == "uncertain" and (event.get("agent_decision") or {}).get("finding") == "unclear":
+                    st.info("Still uncertain after AI review")
+                    st.caption("Please check the clip to confirm.")
                 elif needs_review:
                     st.info("Needs review")
                 else:
@@ -290,7 +301,7 @@ monitor_tab, detective_tab = st.tabs(["Monitor", "Pet Detective"])
 video = None
 suffix = ".mp4"
 with monitor_tab:
-    upload = st.file_uploader("Recorded video", type=["mp4", "webm"], on_change=reset_results)
+    upload = st.file_uploader("Recorded video", type=["mp4", "mov", "m4v", "webm"], on_change=reset_results)
     if upload is not None:
         video = upload.getvalue()
         suffix = Path(upload.name).suffix.lower()
@@ -325,9 +336,7 @@ with monitor_tab:
         st.download_button("Download analysis JSON", st.session_state["analysis_json"],
                            file_name=analysis_path.name, mime="application/json")
 
-    video_type = "video/mp4"
-    if suffix == ".webm":
-        video_type = "video/webm"
+    video_type = VIDEO_FORMATS[suffix]
     events = st.session_state["events"]
     if video is None:
         st.info("Choose a recording to get started")

@@ -252,18 +252,7 @@ def monitor_updates():
         st.error(st.session_state["analysis_error"])
         with st.expander("Error details"):
             st.code(st.session_state["analysis_log"], language="text")
-    if job["finished"]:
-        flagged = find_events(job["data"]["events"], "All alerts and uncertain events")
-        if flagged:
-            st.subheader("All incident clips")
-            show_reel(job["source"], suffix, flagged, "monitor")
-        if st.session_state["analysis_json"]:
-            st.download_button("Download analysis JSON", st.session_state["analysis_json"],
-                               file_name=Path(job["filename"]).stem + ".json", mime="application/json")
-        if st.button("Review recording and evidence"):
-            st.session_state["monitor_review_mode"] = True
-            st.rerun()
-    elif st.button("Stop monitor", disabled=job["stopping"]):
+    if not job["finished"] and st.button("Stop monitor", disabled=job["stopping"]):
         job["stopping"] = True
         job["process"].send_signal(signal.SIGINT)
         st.rerun()
@@ -442,7 +431,7 @@ with monitor_tab:
             with st.container(key="monitor_feed"):
                 st.video(video, format=video_type, autoplay=True, muted=True)
             clock = monitor_clock(
-                key=Path(job["folder"].name).name,
+                key=Path(job["folder"].name).name.replace("_", "-"),
                 data={"run_id": job["folder"].name, "seconds": job["clock"].get("seconds", 0),
                       "stopping": job["stopping"], "finished": job["finished"],
                       "has_clock": bool(job["clock"]),

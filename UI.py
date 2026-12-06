@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
-import time
 from tempfile import TemporaryDirectory
 
 import streamlit as st
+from streamlit.components.v2 import component
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -21,6 +22,7 @@ VIDEO_FORMATS = {
     ".webm": "video/webm"
 }
 QUESTIONS = {
+    "All alerts and uncertain events": [],
     "Did my dog chew furniture?": ["household object", "household objects", "furniture"],
     "Did my dog chew a toy?": ["toy", "toys"],
     "Were there signs of vomiting?": [],
@@ -33,6 +35,13 @@ def reset_reel():
 
 
 def reset_results():
+    job = st.session_state.get("monitor_job")
+    if job:
+        if job["process"].poll() is None:
+            return
+        job["folder"].cleanup()
+    st.session_state["monitor_job"] = None
+    st.session_state["monitor_review_mode"] = False
     st.session_state["events"] = None
     st.session_state["selected_event"] = None
     st.session_state["reviewed"] = []
@@ -41,6 +50,8 @@ def reset_results():
     st.session_state["analysis_log"] = ""
     st.session_state["analysis_path"] = None
     st.session_state["analysis_json"] = None
+    st.session_state["replay_event"] = None
+    st.session_state["replay_count"] = 0
     reset_reel()
 
 
@@ -62,7 +73,7 @@ def load_events(timeline):
     return sorted(data["events"], key=lambda event: event["start_seconds"])
 
 
-def show_live_results(data, status, results):
+def show_live_results(data, status, results, source=None, video_type="video/mp4"):
     progress = data.get("progress", {})
     windows = progress.get("completed_windows", 0)
     end = progress.get("analyzed_until_seconds", 0)
@@ -74,14 +85,17 @@ def show_live_results(data, status, results):
         message += f" {pending} reviews pending."
     status.info(message)
     with results.container():
-        for event in data["events"]:
+        for index, event in enumerate(data["events"]):
             with st.container(border=True):
                 st.subheader(event["behavior"].replace("_", " ").capitalize())
                 st.caption(f'{event["start_seconds"]:g} to {event["end_seconds"]:g} seconds')
                 if event.get("visible_evidence"):
                     st.text(event["visible_evidence"])
                 action = event_action(event)
-                if action == "alert_candidate":
+                event_id = event.get("event_id", str(index))
+                if event_id in st.session_state["reviewed"]:
+                    st.success("Reviewed")
+                elif action == "alert_candidate":
                     st.warning("ALERT")
                 elif action == "review_pending":
                     st.info("Review in progress")
@@ -92,101 +106,167 @@ def show_live_results(data, status, results):
                     st.info("Needs review")
                 else:
                     st.caption("Recorded")
+                if source is not None:
+                    if st.button("Review clip", key="live_clip_" + event_id):
+                        # Keep the chosen range fixed while new results arrive.
+                        st.session_state["replay_event"] = event.copy()
+                        st.session_state["replay_count"] = st.session_state.get("replay_count", 0) + 1
+                    if action != "record_only" and event_id not in st.session_state["reviewed"]:
+                        if st.button("Mark as reviewed", key="live_review_" + event_id):
+                            st.session_state["reviewed"].append(event_id)
+        selected = st.session_state.get("replay_event")
+        if selected is not None and source is not None:
+            st.subheader("Evidence replay")
+            st.caption(f"{selected['start_seconds']:g} to {selected['end_seconds']:g} seconds")
+            # A new container also lets the same clip be replayed again.
+            with st.container(key="evidence_replay_" + str(st.session_state["replay_count"])):
+                st.video(str(source), format=video_type, start_time=math.floor(selected["start_seconds"]),
+                         end_time=math.ceil(selected["end_seconds"]), autoplay=True, muted=True)
 
 
-def run_monitor(video, filename):
+def start_monitor(video, filename):
     if not os.environ.get("GEMINI_API_KEY"):
         raise ValueError("Set GEMINI_API_KEY before starting the monitor.")
-    script = PROJECT_DIR / "yodawatch.py"
-    if not script.is_file():
-        raise ValueError("Put UI.py in the same folder as yodawatch.py.")
-    upload_path = Path(filename)
-    stem = upload_path.stem
-    suffix = upload_path.suffix.lower()
-    if not stem or suffix not in VIDEO_FORMATS:
-        raise ValueError("Choose a named MP4, MOV, M4V or WebM recording.")
-    clip_id = re.sub(r"[^\w-]+", "_", stem)
-    final_path = PROJECT_DIR / "output" / (stem + ".json")
-
-    with TemporaryDirectory() as folder:
-        source = Path(folder) / ("recording" + suffix)
-        source.write_bytes(video)
-        output_dir = Path(folder) / "outputs"
-        command = [
-            sys.executable, str(script), "--video", str(source),
-            "--splitvideo", "--agent", "--clip-id", clip_id,
-            "--out-dir", str(output_dir)
-        ]
-        status = st.empty()
-        player, timeline = st.columns([3, 2])
-        with player:
-            preview = st.empty()
-            video_type = VIDEO_FORMATS[suffix]
-            preview.video(video, format=video_type)
-        with timeline:
-            results = st.empty()
-        status.info("Preparing the video. Waiting for the first analysis result...")
-        timeline_path = output_dir / (clip_id + ".json")
-        log_path = Path(folder) / "analysis.log"
-        previous = ""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in VIDEO_FORMATS:
+        raise ValueError("Choose an MP4, MOV, M4V or WebM recording.")
+    clip_id = re.sub(r"[^\w-]+", "_", Path(filename).stem)
+    folder = TemporaryDirectory(prefix="yodawatch-monitor-")
+    root = Path(folder.name)
+    source = root / ("recording" + suffix)
+    source.write_bytes(video)
+    playback = root / "playback.json"
+    playback.write_text('{"available_until_seconds": 0, "ended": false}')
+    output_dir = root / "outputs"
+    command = [
+        sys.executable, str(PROJECT_DIR / "yodawatch.py"), "--video", str(source),
+        "--splitvideo", "--agent", "--clip-id", clip_id,
+        "--playback-file", str(playback), "--out-dir", str(output_dir)
+    ]
+    log_path = root / "analysis.log"
+    try:
         with log_path.open("w", encoding="utf-8") as log:
-            process = subprocess.Popen(command, cwd=PROJECT_DIR, stdout=log,
-                                       stderr=subprocess.STDOUT)
-            try:
-                while process.poll() is None:
-                    if timeline_path.is_file():
-                        try:
-                            text = timeline_path.read_text(encoding="utf-8")
-                        except (FileNotFoundError, PermissionError):
-                            text = ""
-                        if text and text != previous:
-                            data = json.loads(text)
-                            st.session_state["events"] = data["events"]
-                            st.session_state["partial_results"] = True
-                            reset_reel()
-                            show_live_results(data, status, results)
-                            previous = text
-                    time.sleep(0.5)
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait()
-        status.empty()
-        results.empty()
-        preview.empty()
-        if process.returncode != 0:
-            detail = log_path.read_text(encoding="utf-8", errors="replace")
-            st.session_state["analysis_log"] = detail
-            message = "Analysis failed. Open error details below."
-            for line in reversed(detail.splitlines()):
-                if line.strip():
-                    message = line.strip()[:500]
-                    break
-            raise ValueError(message)
-        with timeline_path.open(encoding="utf-8") as timeline:
-            events = load_events(timeline)
-            timeline.seek(0)
-            data = json.load(timeline)
-        if data.get("progress", {}).get("status") != "completed":
-            raise ValueError("Analysis stopped before all windows and reviews finished.")
-        if data.get("agent_run", {}).get("status") == "completed_with_errors":
-            st.session_state["events"] = events
-            st.session_state["partial_results"] = True
-            st.session_state["analysis_log"] = log_path.read_text(encoding="utf-8", errors="replace")
-            raise ValueError("An agent planning or review step failed. The analysis was not saved.")
+            process = subprocess.Popen(command, cwd=PROJECT_DIR, stdout=log, stderr=subprocess.STDOUT)
+    except OSError:
+        folder.cleanup()
+        raise
+    st.session_state["monitor_job"] = {
+        "folder": folder, "process": process, "source": source, "filename": filename,
+        "timeline": output_dir / (clip_id + ".json"), "log": log_path,
+        "playback_file": playback, "available": 0, "clock": {},
+        "data": {"events": [], "progress": {}}, "finished": False, "stopping": False
+    }
 
-        data["video"] = upload_path.name
-        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=final_path.parent) as save_folder:
-            temporary = Path(save_folder) / "analysis.json"
-            temporary.write_text(payload, encoding="utf-8")
-            temporary.replace(final_path)
-        st.session_state["analysis_path"] = str(final_path)
-        st.session_state["analysis_json"] = payload
-        st.session_state["partial_results"] = False
-        st.success("Analysis complete")
-        return events
+
+def playback_changed():
+    # Receiving the player's position reruns the page.
+    pass
+
+
+monitor_clock = component(
+    "yodawatch_monitor_clock", html="<span></span>",
+    js=(PROJECT_DIR / "monitor_clock.js").read_text(encoding="utf-8")
+)
+
+
+def update_playback(job, clock):
+    if not clock:
+        return
+    job["clock"] = clock
+    job["available"] = max(job["available"], clock.get("seconds", 0))
+    payload = {"available_until_seconds": job["available"], "ended": clock.get("ended", False)}
+    temporary = job["playback_file"].with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    temporary.replace(job["playback_file"])
+
+
+def finish_monitor(job):
+    detail = job["log"].read_text(encoding="utf-8", errors="replace")
+    data = job["data"]
+    job["finished"] = True
+    if job["stopping"]:
+        st.session_state["analysis_error"] = "Monitor stopped. Showing any completed results."
+        return
+    if job["process"].returncode != 0 or data.get("progress", {}).get("status") != "completed":
+        st.session_state["analysis_error"] = "Analysis did not finish. Showing any completed results."
+        st.session_state["analysis_log"] = detail
+        return
+    if data.get("agent_run", {}).get("status") == "completed_with_errors":
+        st.session_state["analysis_error"] = "An AI step failed. Showing partial results."
+        st.session_state["analysis_log"] = detail
+        return
+    data["video"] = Path(job["filename"]).name
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    final_path = PROJECT_DIR / "output" / (Path(job["filename"]).stem + ".json")
+    final_path.parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=final_path.parent) as folder:
+        temporary = Path(folder) / "analysis.json"
+        temporary.write_text(payload, encoding="utf-8")
+        temporary.replace(final_path)
+    st.session_state["analysis_path"] = str(final_path)
+    st.session_state["analysis_json"] = payload
+    st.session_state["partial_results"] = False
+
+
+@st.fragment(run_every=0.5)
+def monitor_updates():
+    job = st.session_state["monitor_job"]
+    if job["timeline"].is_file():
+        try:
+            data = json.loads(job["timeline"].read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = job["data"]
+        job["data"] = data
+        st.session_state["events"] = data["events"]
+        if not job["finished"]:
+            st.session_state["partial_results"] = True
+    if job["process"].poll() is not None and not job["finished"]:
+        finish_monitor(job)
+    clock = job["clock"]
+    progress = job["data"].get("progress", {})
+    played, analyzed = st.columns(2)
+    played.metric("Playback", f"{clock.get('seconds', 0):.0f}s")
+    analyzed.metric("Analyzed through", f"{progress.get('analyzed_until_seconds', 0):g}s")
+    if clock.get("error"):
+        st.error(clock["error"])
+    elif job["finished"]:
+        if st.session_state["analysis_error"]:
+            st.warning("Monitor ended with partial results")
+        else:
+            st.success("Monitoring complete")
+    elif job["stopping"]:
+        st.info("Stopping monitor; finishing active requests.")
+    elif clock.get("ended"):
+        st.info("Recording ended. Finishing remaining analysis and reviews.")
+    elif clock.get("paused", True):
+        st.info("Playback paused. No new footage is being released for analysis.")
+    else:
+        st.info("MONITORING · Recorded video simulation · 1× playback")
+    status = st.empty()
+    results = st.empty()
+    suffix = job["source"].suffix.lower()
+    show_live_results(job["data"], status, results, job["source"], VIDEO_FORMATS[suffix])
+    if not job["data"]["events"]:
+        st.caption("No events reported yet. Analysis may be behind playback.")
+    if st.session_state["analysis_error"]:
+        st.error(st.session_state["analysis_error"])
+        with st.expander("Error details"):
+            st.code(st.session_state["analysis_log"], language="text")
+    if job["finished"]:
+        flagged = find_events(job["data"]["events"], "All alerts and uncertain events")
+        if flagged:
+            st.subheader("All incident clips")
+            show_reel(job["source"], suffix, flagged, "monitor")
+        if st.session_state["analysis_json"]:
+            st.download_button("Download analysis JSON", st.session_state["analysis_json"],
+                               file_name=Path(job["filename"]).stem + ".json", mime="application/json")
+        if st.button("Review recording and evidence"):
+            st.session_state["monitor_review_mode"] = True
+            st.rerun()
+    elif st.button("Stop monitor", disabled=job["stopping"]):
+        job["stopping"] = True
+        job["process"].send_signal(signal.SIGINT)
+        st.rerun()
 
 
 def event_action(event):
@@ -200,7 +280,10 @@ def find_events(events, question):
     for event in events:
         behavior = event["behavior"].lower().strip()
         target = str(event.get("chewing_target", "")).lower().strip()
-        if question == "Did my dog scratch furniture?":
+        if question == "All alerts and uncertain events":
+            if event_action(event) != "record_only":
+                matches.append(event)
+        elif question == "Did my dog scratch furniture?":
             if behavior == "furniture_scratching":
                 matches.append(event)
         elif question == "Were there signs of vomiting?":
@@ -240,6 +323,27 @@ def make_reel(video, suffix, events):
         return output.read_bytes()
 
 
+def show_reel(video, suffix, events, key):
+    signature = []
+    for event in events:
+        signature.append((event["behavior"], event["start_seconds"], event["end_seconds"]))
+    if st.button("Build evidence reel", key="build_" + key):
+        reset_reel()
+        try:
+            with st.spinner("Putting the clips together..."):
+                source = video
+                if isinstance(source, Path):
+                    source = source.read_bytes()
+                st.session_state["reel"] = make_reel(source, suffix, events)
+                st.session_state["reel_signature"] = signature
+        except (ValueError, OSError) as error:
+            st.error(str(error))
+    if st.session_state.get("reel") and st.session_state.get("reel_signature") == signature:
+        st.video(st.session_state["reel"])
+        st.download_button("Download evidence reel", st.session_state["reel"],
+                           file_name="evidence.mp4", mime="video/mp4", key="download_" + key)
+
+
 def show_events(video, video_type, events):
     player, timeline = st.columns([3, 2])
     with player:
@@ -250,7 +354,8 @@ def show_events(video, video_type, events):
             event = events[selected]
             start = math.floor(event["start_seconds"])
             end = math.ceil(event["end_seconds"])
-            st.video(video, format=video_type, start_time=start, end_time=end)
+            with st.container(key="saved_replay_" + str(st.session_state.get("replay_count", 0))):
+                st.video(video, format=video_type, start_time=start, end_time=end, autoplay=True, muted=True)
             if st.button("Back to full recording"):
                 st.session_state["selected_event"] = None
                 st.rerun()
@@ -267,9 +372,10 @@ def show_events(video, video_type, events):
                     st.text(event["visible_evidence"])
                 if event.get("uncertainty_reason"):
                     st.text("Uncertainty: " + event["uncertainty_reason"])
+                event_id = event.get("event_id", str(index))
                 action = event_action(event)
                 needs_review = action in ("alert_candidate", "review", "review_clip", "review_pending", "uncertain")
-                if index in st.session_state["reviewed"]:
+                if event_id in st.session_state["reviewed"]:
                     st.success("Reviewed")
                 elif action == "alert_candidate":
                     st.warning("ALERT")
@@ -284,16 +390,17 @@ def show_events(video, video_type, events):
                     st.caption("Recorded")
                 if st.button("Review clip", key=f"clip_{index}"):
                     st.session_state["selected_event"] = index
+                    st.session_state["replay_count"] = st.session_state.get("replay_count", 0) + 1
                     st.rerun()
-                if needs_review and index not in st.session_state["reviewed"]:
+                if needs_review and event_id not in st.session_state["reviewed"]:
                     if st.button("Mark as reviewed", key=f"review_{index}"):
-                        st.session_state["reviewed"].append(index)
+                        st.session_state["reviewed"].append(event_id)
                         st.rerun()
 
 
 st.set_page_config(page_title="YodaWatch", layout="wide")
 st.title("YodaWatch")
-st.caption("Analyze recorded videos and review the evidence")
+st.caption("Watch your dog’s activity and review events as they are detected")
 if "events" not in st.session_state:
     reset_results()
 
@@ -301,51 +408,62 @@ monitor_tab, detective_tab = st.tabs(["Monitor", "Pet Detective"])
 video = None
 suffix = ".mp4"
 with monitor_tab:
-    upload = st.file_uploader("Recorded video", type=["mp4", "mov", "m4v", "webm"], on_change=reset_results)
+    job = st.session_state.get("monitor_job")
+    running = job is not None and not job["finished"]
+    st.caption("Monitor simulation")
+    with st.expander("Choose monitor recording", expanded=job is None):
+        upload = st.file_uploader("Monitor recording", type=["mp4", "mov", "m4v", "webm"],
+                                  on_change=reset_results, disabled=running)
+        saved = st.checkbox("Use saved analysis", on_change=reset_results, disabled=running)
     if upload is not None:
         video = upload.getvalue()
         suffix = Path(upload.name).suffix.lower()
-
-    saved = st.checkbox("Use saved analysis", on_change=reset_results)
     if saved:
-        timeline = st.file_uploader("Matching YodaWatch timeline JSON", type=["json"],
-                                    on_change=reset_results)
+        timeline = st.file_uploader("Matching YodaWatch timeline JSON", type=["json"], on_change=reset_results)
         if timeline is not None:
             try:
                 st.session_state["events"] = load_events(timeline)
             except (ValueError, OverflowError) as error:
                 st.error(str(error))
     elif video is not None:
-        st.caption("Events and review decisions update as analysis runs")
-        if st.button("Start monitor"):
+        if st.button("Start monitor", disabled=running):
             reset_results()
             try:
-                st.session_state["events"] = run_monitor(video, upload.name)
-            except (ValueError, OSError, OverflowError) as error:
+                start_monitor(video, upload.name)
+                st.rerun()
+            except (ValueError, OSError) as error:
                 st.session_state["analysis_error"] = str(error)
-
-    if st.session_state.get("analysis_error"):
-        st.error(st.session_state["analysis_error"])
-        if st.session_state.get("analysis_log"):
-            with st.expander("Error details"):
-                st.code(st.session_state["analysis_log"], language="text")
-
-    if st.session_state.get("analysis_path"):
-        analysis_path = Path(st.session_state["analysis_path"])
-        st.text(f"Saved analysis location: {analysis_path}")
-        st.download_button("Download analysis JSON", st.session_state["analysis_json"],
-                           file_name=analysis_path.name, mime="application/json")
-
+    job = st.session_state.get("monitor_job")
     video_type = VIDEO_FORMATS[suffix]
-    events = st.session_state["events"]
-    if video is None:
-        st.info("Choose a recording to get started")
-    elif events is None:
+    if job is not None and not st.session_state["monitor_review_mode"]:
+        player, timeline = st.columns([3, 2])
+        with player:
+            st.subheader("Monitor view")
+            with st.container(key="monitor_feed"):
+                st.video(video, format=video_type, autoplay=True, muted=True)
+            clock = monitor_clock(
+                key=Path(job["folder"].name).name,
+                data={"run_id": job["folder"].name, "seconds": job["clock"].get("seconds", 0),
+                      "stopping": job["stopping"], "finished": job["finished"],
+                      "has_clock": bool(job["clock"]),
+                      "ended": job["clock"].get("ended", False)},
+                default={"playback": {}}, on_playback_change=playback_changed
+            )
+            update_playback(job, clock.playback)
+            st.caption("1× playback. Pausing pauses new input; pending analysis continues.")
+        with timeline:
+            st.subheader("Alerts and event timeline")
+            monitor_updates()
+    elif video is None:
+        st.info("Choose a recording, then start the simulated monitor.")
+    elif st.session_state["events"] is None:
         st.video(video, format=video_type)
+        if st.session_state["analysis_error"]:
+            st.error(st.session_state["analysis_error"])
     else:
         if st.session_state.get("partial_results"):
-            st.warning("Showing partial results because the analysis is incomplete")
-        show_events(video, video_type, events)
+            st.warning("Showing partial analysis results")
+        show_events(video, video_type, st.session_state["events"])
 
 with detective_tab:
     events = st.session_state["events"]
@@ -364,12 +482,4 @@ with detective_tab:
                 st.write(f'Clip {number}: {event["start_seconds"]:g} to {event["end_seconds"]:g} seconds in the original recording')
                 if event.get("visible_evidence"):
                     st.text(event["visible_evidence"])
-            if st.button("Build evidence reel"):
-                reset_reel()
-                try:
-                    with st.spinner("Putting the clips together..."):
-                        st.session_state["reel"] = make_reel(video, suffix, matches)
-                except (ValueError, OSError) as error:
-                    st.error(str(error))
-            if st.session_state["reel"]:
-                st.video(st.session_state["reel"])
+            show_reel(video, suffix, matches, "detective")

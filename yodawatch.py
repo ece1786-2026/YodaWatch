@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -263,6 +264,16 @@ def save_window_timeline(record, results, dest, window, previous, alerted, revie
     return previous
 
 
+def playback_position(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    seconds = data.get("available_until_seconds", 0)
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Invalid playback position.")
+    if data.get("ended") is True:
+        return math.inf
+    return seconds
+
+
 def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, dest):
     ranges = video_windows(duration, args.window_seconds, args.overlap_seconds)
     windows = []
@@ -273,7 +284,8 @@ def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, des
     record["run"] = {
         "model": args.model, "prompt_file": args.prompt.name, "prompt": prompt,
         "window_seconds": args.window_seconds, "overlap_seconds": args.overlap_seconds,
-        "analysis_workers": 2, "review_workers": 1
+        "analysis_workers": 2, "review_workers": 1,
+        "playback_gated": bool(getattr(args, "playback_file", None))
     }
     record["window_runs"] = []
     record["progress"] = {"status": "analyzing", "completed_windows": 0,
@@ -291,8 +303,15 @@ def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, des
     print("Using 2 analysis threads and 1 review thread.", flush=True)
     try:
         while next_window < len(ranges) or review_jobs or review_queue:
+            available = math.inf
+            playback_file = getattr(args, "playback_file", None)
+            if playback_file:
+                available = playback_position(playback_file)
             # Keep only two uncommitted analysis windows in flight.
             while next_submit < len(ranges) and len(analysis_jobs) + len(ready) < 2:
+                # A simulated camera cannot analyze footage that has not played.
+                if ranges[next_submit]["end_seconds"] > available + 1e-6:
+                    break
                 window_file = raw.parent / clip_id / f"window_{next_submit + 1:04d}.json"
                 job = analysis_pool.submit(analyze_window, part, ranges[next_submit], prompt,
                                            args, key, clip_id, video_path, window_file)
@@ -319,6 +338,8 @@ def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, des
                         record["progress"]["pending_reviews"] = len(review_jobs) + len(review_queue)
                         previous = save_window_timeline(record, results, dest, results[index]["window"],
                                                         previous, alerted, reviewed=True)
+            else:
+                time.sleep(0.1)
 
             # A faster later window waits here, keeping event IDs and merging stable.
             while next_window in ready:
@@ -375,8 +396,13 @@ def main(argv=None):
     )
     parser.add_argument("--window-seconds", type=float, default=12, help="window length for --splitvideo (default: 12)")
     parser.add_argument("--overlap-seconds", type=float, default=2, help="window overlap for --splitvideo (default: 2)")
+    parser.add_argument("--playback-file", type=Path, help="wait for played windows using the web monitor's progress file")
     args = parser.parse_args(argv)
     try:
+        if args.playback_file and (not args.splitvideo or args.observations):
+            raise ValueError("--playback-file requires --splitvideo with live model analysis.")
+        if args.playback_file and not args.playback_file.is_file():
+            raise ValueError("Playback progress file does not exist.")
         if not math.isfinite(args.window_seconds) or args.window_seconds <= 0:
             raise ValueError("Window length must be positive.")
         if not math.isfinite(args.overlap_seconds) or not 0 <= args.overlap_seconds < args.window_seconds:

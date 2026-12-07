@@ -1,4 +1,7 @@
 import json
+import hashlib
+from datetime import datetime
+from pet_history import HISTORY_DIR, pet_folder, recording_time, read_records, pet_summary, history_events
 import math
 import os
 from pathlib import Path
@@ -26,7 +29,8 @@ QUESTIONS = {
     "Did my dog chew furniture?": ["household object", "household objects", "furniture"],
     "Did my dog chew a toy?": ["toy", "toys"],
     "Were there signs of vomiting?": [],
-    "Did my dog scratch furniture?": []
+    "Did my dog scratch furniture?": [],
+    "Was my dog panting?": []
 }
 
 
@@ -124,7 +128,7 @@ def show_live_results(data, status, results, source=None, video_type="video/mp4"
                          end_time=math.ceil(selected["end_seconds"]), autoplay=True, muted=True)
 
 
-def start_monitor(video, filename):
+def start_monitor(video, filename, pet_id=None, recorded_at=None, simulated=False):
     if not os.environ.get("GEMINI_API_KEY"):
         raise ValueError("Set GEMINI_API_KEY before starting the monitor.")
     suffix = Path(filename).suffix.lower()
@@ -143,6 +147,18 @@ def start_monitor(video, filename):
         "--splitvideo", "--agent", "--clip-id", clip_id,
         "--playback-file", str(playback), "--out-dir", str(output_dir)
     ]
+    if pet_id:
+        recording_time(recorded_at)
+        archive = pet_folder(HISTORY_DIR, pet_id) / "videos"
+        archive.mkdir(parents=True, exist_ok=True)
+        saved_source = archive / (hashlib.sha256(video).hexdigest() + suffix)
+        if not saved_source.exists():
+            saved_source.write_bytes(video)
+        command[command.index(str(source))] = str(saved_source)
+        source = saved_source
+        command.extend(["--pet-id", pet_id, "--recorded-at", recorded_at])
+        if simulated:
+            command.append("--simulated-history")
     log_path = root / "analysis.log"
     try:
         with log_path.open("w", encoding="utf-8") as log:
@@ -185,7 +201,9 @@ def finish_monitor(job):
     data = job["data"]
     job["finished"] = True
     if job["stopping"]:
-        st.session_state["analysis_error"] = "Monitor stopped. Showing any completed results."
+        st.session_state["analysis_error"] = ""
+        st.session_state["analysis_log"] = ""
+        st.session_state["partial_results"] = True
         return
     if job["process"].returncode != 0 or data.get("progress", {}).get("status") != "completed":
         st.session_state["analysis_error"] = "Analysis did not finish. Showing any completed results."
@@ -208,7 +226,14 @@ def finish_monitor(job):
     st.session_state["partial_results"] = False
 
 
-@st.fragment(run_every=0.5)
+# Stop polling once the monitor has finished.
+active_monitor = st.session_state.get("monitor_job")
+refresh_interval = None
+if active_monitor and not active_monitor["finished"]:
+    refresh_interval = 0.5
+
+
+@st.fragment(run_every=refresh_interval)
 def monitor_updates():
     job = st.session_state["monitor_job"]
     if job["timeline"].is_file():
@@ -222,6 +247,7 @@ def monitor_updates():
             st.session_state["partial_results"] = True
     if job["process"].poll() is not None and not job["finished"]:
         finish_monitor(job)
+        st.rerun()
     clock = job["clock"]
     progress = job["data"].get("progress", {})
     played, analyzed = st.columns(2)
@@ -230,7 +256,11 @@ def monitor_updates():
     if clock.get("error"):
         st.error(clock["error"])
     elif job["finished"]:
-        if st.session_state["analysis_error"]:
+        if job["stopping"]:
+            st.session_state["analysis_error"] = ""
+            st.session_state["analysis_log"] = ""
+            st.info("Monitor stopped. Completed results are still available.")
+        elif st.session_state["analysis_error"]:
             st.warning("Monitor ended with partial results")
         else:
             st.success("Monitoring complete")
@@ -245,13 +275,15 @@ def monitor_updates():
     status = st.empty()
     results = st.empty()
     suffix = job["source"].suffix.lower()
+    show_history_notices(job["data"], "monitor_history")
     show_live_results(job["data"], status, results, job["source"], VIDEO_FORMATS[suffix])
     if not job["data"]["events"]:
         st.caption("No events reported yet. Analysis may be behind playback.")
-    if st.session_state["analysis_error"]:
+    if st.session_state["analysis_error"] and not job["stopping"]:
         st.error(st.session_state["analysis_error"])
-        with st.expander("Error details"):
-            st.code(st.session_state["analysis_log"], language="text")
+        if st.session_state["analysis_log"].strip():
+            with st.expander("Error details"):
+                st.code(st.session_state["analysis_log"], language="text")
     if not job["finished"] and st.button("Stop monitor", disabled=job["stopping"]):
         job["stopping"] = True
         job["process"].send_signal(signal.SIGINT)
@@ -274,6 +306,9 @@ def find_events(events, question):
                 matches.append(event)
         elif question == "Did my dog scratch furniture?":
             if behavior == "furniture_scratching":
+                matches.append(event)
+        elif question == "Was my dog panting?":
+            if behavior == "panting":
                 matches.append(event)
         elif question == "Were there signs of vomiting?":
             if behavior == "suspected vomiting":
@@ -387,13 +422,51 @@ def show_events(video, video_type, events):
                         st.rerun()
 
 
+def show_history_notices(record, key="saved_history"):
+    for number, notice in enumerate(record.get("history_notices", [])):
+        st.warning(notice["title"])
+        st.write(notice["message"])
+        st.caption("At this recording, observations in the past 24 hours: " + str(notice["counts"]))
+        st.caption('Based on recent observations. Please consult a veterinarian if concerned.')
+        with st.expander("Related video evidence"):
+            evidence = notice["evidence"]
+            if not evidence:
+                st.caption("No evidence clips available.")
+                continue
+            # Load one clip instead of rebuilding every historical player.
+            selected = st.selectbox("Related event", range(len(evidence)),
+                                    format_func=lambda i: evidence[i]["behavior"] + " · " + evidence[i]["occurred_at"],
+                                    key=key + "_" + str(number))
+            event = evidence[selected]
+            source = event.get("video")
+            if source and Path(source).is_file():
+                st.video(source, format=VIDEO_FORMATS.get(Path(source).suffix.lower(), "video/mp4"),
+                         start_time=math.floor(event["start_seconds"]),
+                         end_time=math.ceil(event["end_seconds"]))
+            else:
+                st.caption("Source video is no longer available.")
+
+
 st.set_page_config(page_title="YodaWatch", layout="wide")
 st.title("YodaWatch")
 st.caption("Watch your dog’s activity and review events as they are detected")
 if "events" not in st.session_state:
     reset_results()
 
-monitor_tab, detective_tab = st.tabs(["Monitor", "Pet Detective"])
+with st.sidebar:
+    st.subheader("Pet record")
+    current_job = st.session_state.get("monitor_job")
+    busy = current_job is not None and not current_job["finished"]
+    keep_history = st.checkbox("Save pet history", value=True, disabled=busy)
+    pet_id = st.text_input("Pet ID", placeholder="e.g. yoda", disabled=busy).strip()
+    date = st.date_input("Recording date", disabled=busy)
+    clock_time = st.time_input("Recording start time", disabled=busy)
+    offset = st.text_input("UTC offset", value="-05:00", disabled=busy)
+    simulated = st.checkbox("Simulated history / dates", disabled=busy)
+    st.caption("Use the actual recording time. Mark generated scenarios or invented dates as simulated.")
+    recorded_at = datetime.combine(date, clock_time).isoformat() + offset.strip()
+
+monitor_tab, detective_tab, history_tab = st.tabs(["Monitor", "Pet Detective", "Pet history"])
 video = None
 suffix = ".mp4"
 with monitor_tab:
@@ -418,7 +491,9 @@ with monitor_tab:
         if st.button("Start monitor", disabled=running):
             reset_results()
             try:
-                start_monitor(video, upload.name)
+                if keep_history and not pet_id:
+                    raise ValueError("Enter a Pet ID or turn off Save pet history.")
+                start_monitor(video, upload.name, pet_id if keep_history else None, recorded_at, simulated)
                 st.rerun()
             except (ValueError, OSError) as error:
                 st.session_state["analysis_error"] = str(error)
@@ -472,3 +547,49 @@ with detective_tab:
                 if event.get("visible_evidence"):
                     st.text(event["visible_evidence"])
             show_reel(video, suffix, matches, "detective")
+
+
+with history_tab:
+    if not pet_id:
+        st.info("Enter a Pet ID to view its saved recordings.")
+    else:
+        try:
+            records = []
+            for record in read_records(HISTORY_DIR, pet_id):
+                if record.get("simulated_history", False) == simulated:
+                    records.append(record)
+            summary = pet_summary(records)
+            st.subheader("History for " + pet_id)
+            if simulated:
+                st.info("Simulated history: these records do not establish a real behavioral baseline.")
+            st.write(str(summary["recording_count"]) + " saved recordings")
+            rows = []
+            for behavior, count in summary["event_counts"].items():
+                rows.append({"Behavior": behavior, "Recorded events": count,
+                             "Duration (seconds)": round(summary["event_duration_seconds"][behavior], 1)})
+            if rows:
+                st.dataframe(rows, hide_index=True)
+            st.caption("Counts include uncertain observations. Selected clips do not show the dog's full day.")
+            st.caption("Each video is stored once per pet. Rerunning it updates its record.")
+            if records:
+                records.sort(key=lambda item: recording_time(item["recorded_at"]), reverse=True)
+                selected = st.selectbox("Recording", range(len(records)),
+                                        format_func=lambda i: records[i]["recorded_at"] + " · " + records[i]["clip_id"])
+                record = records[selected]
+                with st.container(border=True):
+                    st.caption("Status: " + record.get("progress", {}).get("status", "saved"))
+                    show_history_notices(record)
+                    for event in history_events(record):
+                        st.write(event["behavior"])
+                        st.caption(event.get("visible_evidence", ""))
+                        if event.get("uncertainty_reason"):
+                            st.caption("Uncertainty: " + event["uncertainty_reason"])
+                        source = record.get("video")
+                        if source and Path(source).is_file():
+                            st.video(source, format=VIDEO_FORMATS.get(Path(source).suffix.lower(), "video/mp4"),
+                             start_time=math.floor(event["start_seconds"]),
+                                     end_time=math.ceil(event["end_seconds"]))
+                        else:
+                            st.caption("Source video is no longer available.")
+        except (ValueError, OSError, KeyError) as error:
+            st.error("Could not read pet history: " + str(error))

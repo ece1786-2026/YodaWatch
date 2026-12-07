@@ -10,3 +10,6 @@ outputs/
 *.m4v
 *.avi
 *.webm
+
+# Pet records and archived evidence stay local.
+pet_history/

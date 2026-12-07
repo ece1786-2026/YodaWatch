@@ -4,6 +4,8 @@ import math
 from pathlib import Path
 
 from gemini_video import ask_json
+from datetime import timedelta
+from pet_history import related_history, recording_time
 
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
@@ -33,6 +35,7 @@ FINDINGS = {
     "household_chewing": "alert_candidate",
     "suspected_vomiting": "alert_candidate",
     "furniture_scratching": "alert_candidate",
+    "panting": "record_only",
     "ordinary_activity": "record_only",
     "unclear": "uncertain"
 }
@@ -111,6 +114,15 @@ def monitor(timeline, video_part, duration, model, key, defer_review=False):
             item[field] = event.get(field)
         inputs.append(item)
     data = {"events": inputs, "limitations": timeline.get("limitations")}
+    if "pet_id" in timeline:
+        before = recording_time(timeline["recorded_at"])
+        before += timedelta(seconds=min(event["start_seconds"] for event in events))
+        history = related_history(timeline, timeline["history_directory"], before)
+        data["pet_id"] = timeline["pet_id"]
+        data["related_history"] = history
+        timeline["agent_history_context"] = history
+        policy += "\n" + (PROMPTS / "history_v1.txt").read_text(encoding="utf-8")
+        run["policy"] = policy
     try:
         question = policy + "\n" + json.dumps(data)
         response = ask_json(

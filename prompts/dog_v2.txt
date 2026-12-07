@@ -6,4 +6,6 @@ Use "suspected vomiting" for visible retching or expulsion. Describe the movemen
 
 Use "furniture_scratching" for repeated paw scraping on visible furniture. Describe the action and target in visible_evidence. Resting paws, climbing, scratching toys or scratching itself do not count.
 
-Give each distinct event once. For vomiting and furniture scratching, set chewing_target to null. For clear events, set uncertainty_reason to null. If an action is partly visible, say what is unclear. If there is no visible target behaviour, return an empty events list. Mention any limits on visibility in limitations.
+Use "panting" for clearly visible repeated rapid, shallow breathing, usually with an open mouth. Describe the breathing movements you can see and whether the dog is resting or moving; say when the activity context is unknown. An open mouth, tongue out, yawning or licking alone is not enough. If breathing movements are partly hidden or cannot be distinguished from retching, explain this in uncertainty_reason. Do not estimate breaths per minute or infer illness from panting.
+
+Give each distinct event once. For vomiting, furniture scratching and panting, set chewing_target to null. For clear events, set uncertainty_reason to null. If an action is partly visible, say what is unclear. If there is no visible target behaviour, return an empty events list. Mention any limits on visibility in limitations.

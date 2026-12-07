@@ -5,6 +5,7 @@ export default function(component) {
     let lastSecond = Math.floor(data.seconds || 0);
 
     function report(force) {
+        if (data.finished || data.stopping) return;
         if (!video || video.seeking || !Number.isFinite(video.duration)) return;
         const second = Math.floor(video.currentTime);
         if (!force && second === lastSecond) return;

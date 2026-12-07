@@ -13,6 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from gemini_video import observe, observe_window, ready_video, video_windows
 from monitoring_agent import monitor, review_event
+from pet_history import HISTORY_DIR, attach_pet, file_id, pet_folder, recording_time, update_pet_record
 
 
 def baseline_action(event):
@@ -172,6 +173,15 @@ def show_window_result(record, window, previous, alerted, reviewed=False):
         "review": "Needs a closer look; no confirmed alert.",
         "uncertain": "Uncertain; please check the video."
     }
+    history_key = "history:vomiting_panting"
+    notices = record.get("history_notices", [])
+    if notices and history_key not in alerted:
+        print("[HISTORY NOTICE] " + notices[0]["title"], flush=True)
+        print("Observed counts in 24 hours: " + str(notices[0]["counts"]), flush=True)
+        alerted.add(history_key)
+    elif not notices and history_key in alerted:
+        print("[HISTORY UPDATE] Review no longer supports the combined notice.", flush=True)
+        alerted.remove(history_key)
     for event in record["events"]:
         event_id = event["event_id"]
         if previous.get(event_id) == event:
@@ -208,6 +218,9 @@ def analyze_window(part, window, prompt, args, key, clip_id, video_path, window_
     window = observe_window(part, window, prompt, args.model, key)
     save_json(window_file, window)
     current = build_timeline(clip_id, merge_window_observations([window]), video_path)
+    attach_pet(current, args)
+    if "pet_id" in current:
+        current["history_directory"] = str(args.history_dir)
     if args.agent:
         monitor(current, part, f"{window['end_seconds']:g}s", args.model, key, defer_review=True)
     return {"window": window, "timeline": current}
@@ -255,6 +268,8 @@ def save_window_timeline(record, results, dest, window, previous, alerted, revie
     timeline = build_timeline(record["clip_id"], merge_window_observations(decided_windows), record["video"])
     record["events"] = timeline["events"]
     record["limitations"] = timeline["limitations"]
+    if "pet_id" in record:
+        update_pet_record(record, record["history_directory"])
     save_progress(dest, record)
     show_window_result(record, window, previous, alerted, reviewed)
     previous = {}
@@ -287,6 +302,9 @@ def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, des
         "analysis_workers": 2, "review_workers": 1,
         "playback_gated": bool(getattr(args, "playback_file", None))
     }
+    attach_pet(record, args)
+    if "pet_id" in record:
+        record["history_directory"] = str(args.history_dir)
     record["window_runs"] = []
     record["progress"] = {"status": "analyzing", "completed_windows": 0,
                           "analyzed_until_seconds": 0, "pending_reviews": 0}
@@ -364,6 +382,8 @@ def run_windows(part, duration, prompt, args, key, clip_id, video_path, raw, des
         if isinstance(error, KeyboardInterrupt):
             record["progress"]["status"] = "interrupted"
         record["progress"]["error"] = str(error)
+        if "pet_id" in record:
+            update_pet_record(record, args.history_dir)
         save_progress(dest, record)
         print("Partial results kept in " + str(dest), file=sys.stderr, flush=True)
         raise
@@ -385,6 +405,10 @@ def main(argv=None):
     parser.add_argument("--clip-id", help="defaults to the video filename without its extension")
     parser.add_argument("--observations", type=Path, help="import JSON offline; no video is uploaded")
     parser.add_argument("--video", type=Path, help="send this video to Google unless --observations is given")
+    parser.add_argument("--pet-id", help="save observations for this dog")
+    parser.add_argument("--recorded-at", help="actual recording start, e.g. 2026-12-06T14:00:00-05:00")
+    parser.add_argument("--history-dir", type=Path, default=HISTORY_DIR)
+    parser.add_argument("--simulated-history", action="store_true", help="mark dates and history as a test scenario")
     parser.add_argument("--model", default="gemini-3.8-flash")
     parser.add_argument("--prompt", type=Path, default=Path(__file__).resolve().parent / "prompts/dog_v2.txt")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
@@ -415,6 +439,12 @@ def main(argv=None):
             raise ValueError("local evidence video does not exist")
         if not args.video and not args.observations:
             raise ValueError("Pass --video to analyse a clip, or --observations for offline use.")
+        if args.pet_id:
+            pet_folder(args.history_dir, args.pet_id)
+            recording_time(args.recorded_at)
+            args.recording_id = file_id(args.video or args.observations)
+        elif args.recorded_at or args.simulated_history:
+            raise ValueError("Recording metadata requires --pet-id.")
         clip_id = args.clip_id
         if not clip_id and args.video:
             clip_id = re.sub(r"[^\w-]+", "_", args.video.stem)
@@ -452,6 +482,9 @@ def main(argv=None):
                     # Save the first pass before asking the agent to decide.
                     save_json(raw, observations)
                     record = build_timeline(clip_id, observations, video_path)
+                    attach_pet(record, args)
+                    if "pet_id" in record:
+                        record["history_directory"] = str(args.history_dir)
                     if args.agent:
                         monitor(record, part, duration, args.model, key)
                         print("Monitoring agent:", record["agent_run"]["status"])
@@ -461,7 +494,20 @@ def main(argv=None):
                         "prompt": prompt
                     }
             print(f"Gemini observations: {raw}")
-        save_json(dest, record)
+        attach_pet(record, args)
+        if "pet_id" in record:
+            record["history_directory"] = str(args.history_dir)
+            update_pet_record(record, args.history_dir)
+            if not args.splitvideo:
+                for notice in record["history_notices"]:
+                    print("[HISTORY NOTICE] " + notice["title"], flush=True)
+                    print("Observed counts in 24 hours: " + str(notice["counts"]), flush=True)
+            if args.splitvideo:
+                save_progress(dest, record)
+            else:
+                save_json(dest, record)
+        else:
+            save_json(dest, record)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"error: {exc}\n")
     print(f"{len(record['events'])} event(s): {dest}")

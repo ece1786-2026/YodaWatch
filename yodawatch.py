@@ -151,12 +151,19 @@ def save_json(dest, value):
 
 
 def save_progress(dest, value):
-    # Only replace snapshots created by this run.
     temporary = dest.with_suffix(".json.tmp")
     payload = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
     temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(dest)
 
+    for attempt in range(30):
+        try:
+            temporary.replace(dest)
+            return
+        except PermissionError:
+            if attempt == 29:
+                raise
+            time.sleep(0.1)
+            
 
 def show_window_result(record, window, previous, alerted, reviewed=False):
     start = window["start_seconds"]

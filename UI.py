@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 import streamlit as st
@@ -193,8 +194,14 @@ def update_playback(job, clock):
     payload = {"available_until_seconds": job["available"], "ended": clock.get("ended", False)}
     temporary = job["playback_file"].with_suffix(".tmp")
     temporary.write_text(json.dumps(payload), encoding="utf-8")
-    temporary.replace(job["playback_file"])
-
+    for attempt in range(30):
+        try:
+            temporary.replace(job["playback_file"])
+            break
+        except PermissionError:
+            if attempt == 29:
+                raise
+            time.sleep(0.1)
 
 def finish_monitor(job):
     detail = job["log"].read_text(encoding="utf-8", errors="replace")
@@ -426,8 +433,12 @@ def show_history_notices(record, key="saved_history"):
     for number, notice in enumerate(record.get("history_notices", [])):
         st.warning(notice["title"])
         st.write(notice["message"])
-        st.caption("At this recording, observations in the past 24 hours: " + str(notice["counts"]))
-        st.caption('Based on recent observations. Please consult a veterinarian if concerned.')
+        counts = notice["counts"]
+        st.caption(
+            f"Your dog was panting {counts.get('panting', 0)} times "
+            f"and showed signs of vomiting {counts.get('suspected vomiting', 0)} times "
+            "in the 24 hours leading up to this recording"
+        )
         with st.expander("Related video evidence"):
             evidence = notice["evidence"]
             if not evidence:
@@ -549,7 +560,10 @@ with detective_tab:
             show_reel(video, suffix, matches, "detective")
 
 
-with history_tab:
+with history_tab, st.expander(
+    "History for " + (pet_id or "your pet"),
+    expanded=keep_history
+):
     if not pet_id:
         st.info("Enter a Pet ID to view its saved recordings.")
     else:
@@ -559,7 +573,6 @@ with history_tab:
                 if record.get("simulated_history", False) == simulated:
                     records.append(record)
             summary = pet_summary(records)
-            st.subheader("History for " + pet_id)
             if simulated:
                 st.info("Simulated history: these records do not establish a real behavioral baseline.")
             st.write(str(summary["recording_count"]) + " saved recordings")
